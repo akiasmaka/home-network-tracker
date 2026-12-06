@@ -254,6 +254,15 @@ static __always_inline void update_percpu_stats(void* map, const void* key, __u6
         if (stats != NULL) {
             stats->packets += 1;
             stats->bytes += pkt_len;
+            return;
+        }
+        // If userspace deleted the key between -EEXIST and our retry lookup, re-insert once.
+        if (bpf_map_update_elem(map, key, &init_stats, BPF_NOEXIST) < 0) {
+            stats = bpf_map_lookup_elem(map, key);
+            if (stats != NULL) {
+                stats->packets += 1;
+                stats->bytes += pkt_len;
+            }
         }
     }
 }

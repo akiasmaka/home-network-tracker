@@ -161,6 +161,12 @@ func (w *lazyCompressedResponseWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return
 	}
+	// Informational 1xx responses (e.g. 100 Continue, 103 Early Hints) are non-final
+	// and must be forwarded without locking out the subsequent final status or body.
+	if code >= 100 && code < 200 {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
 	w.statusCode = code
 	w.wroteHeader = true
 	if !w.statusAllowsBody(code) {
@@ -261,20 +267,31 @@ func newHub() *wsHub {
 	return &wsHub{clients: make(map[*wsClient]struct{})}
 }
 
-func (h *wsHub) add(conn *websocket.Conn) (*wsClient, bool) {
+// registerAndStart atomically checks hub closure, buffers any initial message on the
+// client's fresh channel, registers the client, increments h.wg under h.mu, and launches
+// reader/writer pumps. This eliminates both send-on-closed-channel panics and
+// WaitGroup Add/Wait races with closeAll().
+func (h *wsHub) registerAndStart(conn *websocket.Conn, initial *websocket.PreparedMessage) bool {
 	c := &wsClient{
 		conn: conn,
 		send: make(chan *websocket.PreparedMessage, wsClientQueueSize),
 	}
+	if initial != nil {
+		c.send <- initial
+	}
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		_ = conn.Close()
-		return nil, false
+		return false
 	}
 	h.clients[c] = struct{}{}
+	h.wg.Add(2)
 	h.mu.Unlock()
-	return c, true
+
+	h.startClientPumps(c)
+	return true
 }
 
 func (h *wsHub) remove(c *wsClient) {
@@ -336,15 +353,7 @@ func (h *wsHub) closeAll() {
 	h.wg.Wait()
 }
 
-func (h *wsHub) runClientPumps(c *wsClient, initial *websocket.PreparedMessage) {
-	if initial != nil {
-		select {
-		case c.send <- initial:
-		default:
-		}
-	}
-
-	h.wg.Add(2)
+func (h *wsHub) startClientPumps(c *wsClient) {
 	// Writer pump
 	go func() {
 		defer h.wg.Done()
@@ -517,12 +526,8 @@ func (s *Server) buildHandler() (*http.ServeMux, *wsHub) {
 		if err != nil {
 			return
 		}
-		client, ok := hub.add(conn)
-		if !ok {
-			return
-		}
 		initial, _ := s.prepareSummaryMessage()
-		hub.runClientPumps(client, initial)
+		hub.registerAndStart(conn, initial)
 	}))
 
 	mux.HandleFunc("/api/history", s.withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
@@ -561,10 +566,16 @@ func (s *Server) buildHandler() (*http.ServeMux, *wsHub) {
 				zap.Int("count", len(points)))
 		}
 
-		etag := fmt.Sprintf(`"%s-0"`, rangeKey)
+		etag := fmt.Sprintf(`W/"%s-0"`, rangeKey)
 		if len(points) > 0 {
+			first := points[0]
 			last := points[len(points)-1]
-			etag = fmt.Sprintf(`"%s-%d-%d-%d-%d"`, rangeKey, len(points), last.Timestamp, last.BytesIn, last.BytesOut)
+			etag = fmt.Sprintf(
+				`W/"%s-%d-%d-%d-%d-%d-%d-%d-%d-%d"`,
+				rangeKey, len(points),
+				first.Timestamp, first.BytesIn, first.BytesOut, first.DurationMs,
+				last.Timestamp, last.BytesIn, last.BytesOut, last.DurationMs,
+			)
 		}
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", "no-cache")
@@ -638,11 +649,14 @@ func (s *Server) Run(ctx context.Context) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	defer cancelLoop()
+
 	var loopWG sync.WaitGroup
 	loopWG.Add(1)
 	go func() {
 		defer loopWG.Done()
-		s.broadcastLoop(ctx, hub)
+		s.broadcastLoop(loopCtx, hub)
 	}()
 
 	errCh := make(chan error, 1)
@@ -661,6 +675,7 @@ func (s *Server) Run(ctx context.Context) error {
 		runErr = err
 	}
 
+	cancelLoop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)

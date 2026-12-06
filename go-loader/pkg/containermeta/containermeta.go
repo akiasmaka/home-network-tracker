@@ -25,6 +25,7 @@ const (
 	defaultSysClassNet  = "/sys/class/net"
 	perRequestTimeout   = 2 * time.Second
 	maxRefreshTimeout   = 15 * time.Second
+	staleRetentionTTL   = 5 * time.Minute
 )
 
 type ContainerInfo struct {
@@ -47,6 +48,16 @@ type Config struct {
 	InspectNetNS func(procRoot string, pid int) ([]NetNSLink, error)
 }
 
+type cachedContainer struct {
+	info     ContainerInfo
+	lastSeen time.Time
+}
+
+type cachedHostVeth struct {
+	info     HostVethInfo
+	lastSeen time.Time
+}
+
 type Resolver struct {
 	client          *http.Client
 	transport       *http.Transport
@@ -61,9 +72,18 @@ type Resolver struct {
 	refreshMu       sync.Mutex
 	mu              sync.RWMutex
 	byCgroupID      map[uint64]ContainerInfo
+	recentByCgroup  map[uint64]cachedContainer
 	byInterface     map[string][]ContainerInfo
 	hostVethByNetNS map[NetNSLinkKey]HostVethInfo
+	recentHostVeth  map[NetNSLinkKey]cachedHostVeth
 	lastRefresh     time.Time
+	lastAttempt     time.Time
+	onRefresh       func()
+	closed          bool
+
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
 
 func NewResolver(ctx context.Context, logger *zap.Logger, refreshInterval time.Duration) (*Resolver, error) {
@@ -124,6 +144,11 @@ func NewResolverWithConfig(ctx context.Context, logger *zap.Logger, cfg Config) 
 
 	hostNetNSIno, _ := readNetNSInode(filepath.Join(cfg.ProcRoot, "self", "ns", "net"))
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rCtx, cancel := context.WithCancel(ctx)
+
 	r := &Resolver{
 		client:          client,
 		transport:       transport,
@@ -135,26 +160,68 @@ func NewResolverWithConfig(ctx context.Context, logger *zap.Logger, cfg Config) 
 		refreshInterval: cfg.RefreshInterval,
 		inspectNetNS:    inspectFn,
 		byCgroupID:      make(map[uint64]ContainerInfo),
+		recentByCgroup:  make(map[uint64]cachedContainer),
 		byInterface:     make(map[string][]ContainerInfo),
 		hostVethByNetNS: make(map[NetNSLinkKey]HostVethInfo),
+		recentHostVeth:  make(map[NetNSLinkKey]cachedHostVeth),
+		baseCtx:         rCtx,
+		cancel:          cancel,
 	}
 
-	if err := r.refresh(ctx); err != nil {
+	if err := r.refresh(rCtx); err != nil {
+		cancel()
 		transport.CloseIdleConnections()
 		return nil, fmt.Errorf("initial docker metadata refresh failed: %w", err)
 	}
 
-	go r.run(ctx)
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.run(rCtx)
+	}()
 	return r, nil
 }
 
+// SetOnRefresh registers a callback invoked (outside locks) after a successful metadata refresh.
+func (r *Resolver) SetOnRefresh(fn func()) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onRefresh = fn
+	r.mu.Unlock()
+}
+
+// Close cancels background periodic and async refreshes and waits for all goroutines to exit.
+func (r *Resolver) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	if r.cancel != nil {
+		r.cancel()
+	}
+	r.wg.Wait()
+	r.transport.CloseIdleConnections()
+}
+
 // LookupCgroupID returns a copy of ContainerInfo for the given cgroup ID, or nil if not a container.
+// Falls back to recently seen entries within staleRetentionTTL so transient inspect timeouts
+// or final packets from a stopping container never misattribute isolated ifindexes to the host.
 func (r *Resolver) LookupCgroupID(cgroupID uint64) *ContainerInfo {
 	if r == nil || cgroupID == 0 {
 		return nil
 	}
 	r.mu.RLock()
 	info, ok := r.byCgroupID[cgroupID]
+	if !ok {
+		if recent, found := r.recentByCgroup[cgroupID]; found && time.Since(recent.lastSeen) <= staleRetentionTTL {
+			info = recent.info
+			ok = true
+		}
+	}
 	r.mu.RUnlock()
 	if !ok {
 		return nil
@@ -188,8 +255,15 @@ func (r *Resolver) LookupHostVeth(netNSInode uint64, containerIfIndex uint32) (H
 	if r == nil || netNSInode == 0 || containerIfIndex == 0 {
 		return HostVethInfo{}, false
 	}
+	key := NetNSLinkKey{NetNSInode: netNSInode, IfIndex: containerIfIndex}
 	r.mu.RLock()
-	info, ok := r.hostVethByNetNS[NetNSLinkKey{NetNSInode: netNSInode, IfIndex: containerIfIndex}]
+	info, ok := r.hostVethByNetNS[key]
+	if !ok {
+		if recent, found := r.recentHostVeth[key]; found && time.Since(recent.lastSeen) <= staleRetentionTTL {
+			info = recent.info
+			ok = true
+		}
+	}
 	r.mu.RUnlock()
 	return info, ok
 }
@@ -207,23 +281,41 @@ func (r *Resolver) Snapshot() []ContainerInfo {
 	return entries
 }
 
-// TriggerRefreshAsync triggers a non-blocking background refresh if the cache is older than minInterval.
+// TriggerRefreshAsync triggers a non-blocking background refresh if at least minInterval
+// has elapsed since the previous refresh attempt (including failed attempts, preventing
+// retry storms when the Docker daemon is unavailable).
 func (r *Resolver) TriggerRefreshAsync(ctx context.Context, minInterval time.Duration) {
 	if r == nil {
 		return
 	}
-	r.mu.RLock()
-	stale := time.Since(r.lastRefresh) >= minInterval
-	r.mu.RUnlock()
-	if !stale {
+	now := time.Now()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if !r.lastAttempt.IsZero() && now.Sub(r.lastAttempt) < minInterval {
+		r.mu.Unlock()
 		return
 	}
 	if !r.refreshMu.TryLock() {
+		r.mu.Unlock()
 		return
 	}
+	r.lastAttempt = now
+	r.wg.Add(1)
+	r.mu.Unlock()
+
 	go func() {
+		defer r.wg.Done()
 		defer r.refreshMu.Unlock()
-		if err := r.refreshLocked(ctx); err != nil && ctx.Err() == nil {
+		asyncCtx, asyncCancel := context.WithCancel(r.baseCtx)
+		defer asyncCancel()
+		if ctx != nil && ctx != r.baseCtx {
+			stopAfter := context.AfterFunc(ctx, asyncCancel)
+			defer stopAfter()
+		}
+		if err := r.refreshLocked(asyncCtx); err != nil && asyncCtx.Err() == nil {
 			r.logger.Debug("Async Docker metadata refresh failed", zap.Error(err))
 		}
 	}()
@@ -447,12 +539,35 @@ func (r *Resolver) refreshLocked(ctx context.Context) error {
 		byInterface[ifName] = list
 	}
 
+	now := time.Now()
 	r.mu.Lock()
 	r.byCgroupID = updated
+	for cgID, info := range updated {
+		r.recentByCgroup[cgID] = cachedContainer{info: info, lastSeen: now}
+	}
+	for cgID, entry := range r.recentByCgroup {
+		if now.Sub(entry.lastSeen) > staleRetentionTTL {
+			delete(r.recentByCgroup, cgID)
+		}
+	}
 	r.byInterface = byInterface
 	r.hostVethByNetNS = hostVethByNetNS
-	r.lastRefresh = time.Now()
+	for k, info := range hostVethByNetNS {
+		r.recentHostVeth[k] = cachedHostVeth{info: info, lastSeen: now}
+	}
+	for k, entry := range r.recentHostVeth {
+		if now.Sub(entry.lastSeen) > staleRetentionTTL {
+			delete(r.recentHostVeth, k)
+		}
+	}
+	r.lastRefresh = now
+	r.lastAttempt = now
+	cb := r.onRefresh
 	r.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
 	return nil
 }
 

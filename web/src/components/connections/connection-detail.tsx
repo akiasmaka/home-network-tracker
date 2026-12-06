@@ -87,9 +87,13 @@ export const ConnectionDetail = ({ connection, onOpenChange }: ConnectionDetailP
     const dialog = dialogRef.current
     if (!dialog) return
 
-    if (connection && !dialog.open) {
-      dialog.showModal()
-    } else if (!connection && dialog.open) {
+    if (connection) {
+      // Clear any in-flight fallback exit transition so reopening mid-close cancels dialog.close().
+      dialog.removeAttribute("data-closing")
+      if (!dialog.open) {
+        dialog.showModal()
+      }
+    } else if (dialog.open) {
       void closeDialogSmoothly(dialog)
     }
   }, [connection])

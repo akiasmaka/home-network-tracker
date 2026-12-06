@@ -484,3 +484,62 @@ func TestResolverConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEnqueueLookupAtomicDropNeverLeavesInflight(t *testing.T) {
+	// Construct a deterministic Resolver without background workers so queue capacity
+	// is exercised cleanly without data races.
+	r := &Resolver{
+		hosts:              make(map[string][]string),
+		localIPs:           make(map[string]struct{}),
+		cgroupPassiveCache: newTTLCache(16),
+		passiveCache:       newTTLCache(16),
+		ptrCache:           newTTLCache(16),
+		logger:             zap.NewNop(),
+		inflight:           make(map[string]uint64),
+		priorityPtrQueue:   make(chan ptrJob, 1),
+		ptrQueue:           make(chan ptrJob, 1),
+	}
+
+	if _, status := r.EnqueueLookup("198.51.100.1"); status != EnqueueQueued {
+		t.Fatalf("expected first public IP to queue, got %v", status)
+	}
+	if !r.IsInflight("198.51.100.1") {
+		t.Fatal("queued IP must be marked inflight")
+	}
+
+	// Queue is now full; a second public IP must be dropped atomically without leaking inflight.
+	if _, status := r.EnqueueLookup("198.51.100.2"); status != EnqueueDropped {
+		t.Fatalf("expected EnqueueDropped when queue is full, got %v", status)
+	}
+	if r.IsInflight("198.51.100.2") {
+		t.Fatal("dropped IP must never remain marked inflight")
+	}
+
+	// Stale generation clearInflight must NOT clear a newer generation entry.
+	job := <-r.ptrQueue
+	r.inflightMu.Lock()
+	r.inflight[job.ip] = job.gen + 1
+	r.inflightMu.Unlock()
+	r.clearInflight(job.ip, job.gen)
+	if !r.IsInflight(job.ip) {
+		t.Fatal("stale generation clearInflight cleared newer inflight entry")
+	}
+	r.clearInflight(job.ip, job.gen+1)
+	if r.IsInflight(job.ip) {
+		t.Fatal("matching generation clearInflight did not clear inflight entry")
+	}
+}
+
+func TestResolverStartDNSSnifferAfterCloseRejected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r := newResolverWithLookup(ctx, zap.NewNop(), 16, func(context.Context, string) ([]string, error) {
+		return nil, errors.New("unused")
+	})
+	r.Close()
+
+	if err := r.StartDNSSniffer(ctx, "", "/nonexistent.bpf.o"); err == nil {
+		t.Fatal("expected StartDNSSniffer to fail after Resolver.Close()")
+	}
+}

@@ -367,3 +367,121 @@ func TestResolverMapsVethsAndBridgesIncludingSharedNetNS(t *testing.T) {
 		t.Fatalf("br-aabbccddeeff containers = %+v, want [vpn-gw, web-app, worker-a]", got)
 	}
 }
+
+func TestContainerMetaFailureBackoffRetentionAndCleanClose(t *testing.T) {
+	tmp := t.TempDir()
+	sockPath := filepath.Join(tmp, "docker.sock")
+	cgroupRoot := filepath.Join(tmp, "cgroup")
+	procRoot := filepath.Join(tmp, "proc")
+
+	hostNS := filepath.Join(procRoot, "self", "ns", "net")
+	ctrNS := filepath.Join(procRoot, "3001", "ns", "net")
+	for _, p := range []string{hostNS, ctrNS} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("ns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cgDir := filepath.Join(cgroupRoot, "system.slice", "docker-temp.scope")
+	if err := os.MkdirAll(cgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "3001", "cgroup"), []byte("0::/system.slice/docker-temp.scope\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mode atomic.Int32 // 0=normal, 1=empty list (container stopped), 2=500 error
+	var listCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		listCalls.Add(1)
+		switch mode.Load() {
+		case 1:
+			_ = json.NewEncoder(w).Encode([]dockerContainer{})
+		case 2:
+			http.Error(w, "daemon unavailable", http.StatusInternalServerError)
+		default:
+			_ = json.NewEncoder(w).Encode([]dockerContainer{
+				{ID: "temp-id", Names: []string{"/ephemeral"}, Image: "alpine:latest"},
+			})
+		}
+	})
+	mux.HandleFunc("/containers/temp-id/json", func(w http.ResponseWriter, r *http.Request) {
+		var resp dockerContainerInspect
+		resp.State.Pid = 3001
+		resp.HostConfig.NetworkMode = "bridge"
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resolver, err := NewResolverWithConfig(ctx, zap.NewNop(), Config{
+		DockerSocket:    sockPath,
+		CgroupRoot:      cgroupRoot,
+		ProcRoot:        procRoot,
+		RefreshInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewResolverWithConfig failed: %v", err)
+	}
+
+	var onRefreshCalls atomic.Int32
+	resolver.SetOnRefresh(func() {
+		onRefreshCalls.Add(1)
+	})
+
+	stat, _ := os.Stat(cgDir)
+	cgIno := stat.Sys().(*syscall.Stat_t).Ino
+	if info := resolver.LookupCgroupID(cgIno); info == nil || info.Name != "ephemeral" {
+		t.Fatalf("expected ephemeral container initially, got %+v", info)
+	}
+
+	// Container stops (empty list): LookupCgroupID must still retain it briefly via staleRetentionTTL
+	// and onRefresh callback must fire after successful refresh.
+	mode.Store(1)
+	if err := resolver.refresh(ctx); err != nil {
+		t.Fatalf("refresh with empty list failed: %v", err)
+	}
+	if onRefreshCalls.Load() != 1 {
+		t.Fatalf("expected onRefresh callback to fire once, got %d", onRefreshCalls.Load())
+	}
+	if info := resolver.LookupCgroupID(cgIno); info == nil || info.Name != "ephemeral" {
+		t.Fatalf("expected recently stopped container to be retained during grace window, got %+v", info)
+	}
+
+	// Docker starts returning 500: repeated TriggerRefreshAsync within minInterval must throttle.
+	mode.Store(2)
+	before := listCalls.Load()
+	resolver.TriggerRefreshAsync(ctx, 10*time.Second)
+	time.Sleep(40 * time.Millisecond)
+	for i := 0; i < 10; i++ {
+		resolver.TriggerRefreshAsync(ctx, 10*time.Second)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if delta := listCalls.Load() - before; delta > 1 {
+		t.Fatalf("expected failure backoff to throttle retries to <=1, got %d calls", delta)
+	}
+
+	// Close must terminate cleanly and reject subsequent async refreshes.
+	resolver.Close()
+	afterClose := listCalls.Load()
+	resolver.TriggerRefreshAsync(ctx, 0)
+	time.Sleep(30 * time.Millisecond)
+	if listCalls.Load() != afterClose {
+		t.Fatal("expected TriggerRefreshAsync after Close to be ignored")
+	}
+}

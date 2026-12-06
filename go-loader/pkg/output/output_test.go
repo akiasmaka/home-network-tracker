@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,5 +212,165 @@ func TestConnectionsQueryAndOriginSecurityAndWS(t *testing.T) {
 	}
 	if sum.TotalConnections != 2 {
 		t.Fatalf("expected 2 connections in initial WS summary, got %d", sum.TotalConnections)
+	}
+}
+
+func TestWSHubConcurrentRegisterBroadcastAndCloseAllNoPanicOrRace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tr := ct.NewConnectionTracker(ctx, ct.Config{DisableDocker: true, DisableDNSSniffer: true}, zap.NewNop())
+	defer tr.Close()
+
+	srv := &Server{Tracker: tr, Logger: zap.NewNop()}
+	mux, hub := srv.buildHandler()
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	var wg sync.WaitGroup
+	// Concurrent WebSocket clients dialing while broadcasts and hub.closeAll() fire.
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if err != nil {
+				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_, _, _ = conn.ReadMessage()
+			_ = conn.Close()
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		msg, err := srv.prepareSummaryMessage()
+		if err != nil {
+			return
+		}
+		for i := 0; i < 20; i++ {
+			hub.broadcast(msg)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	hub.closeAll()
+	wg.Wait()
+}
+
+func TestHistoryETagInvalidatesWhenBucketDurationGrows(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tr := ct.NewConnectionTracker(ctx, ct.Config{DisableDocker: true, DisableDNSSniffer: true}, zap.NewNop())
+	defer tr.Close()
+
+	store, err := history.NewHistoryStore(filepath.Join(t.TempDir(), "etag.db"), time.Hour, time.Second, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	tr.Store(ct.ConnectionKey{1}, ct.Connection{
+		ConnectionStats: ct.ConnectionStats{Packets: 10, Bytes: 10000},
+		Saddr:           "10.0.0.2",
+		Daddr:           "1.1.1.1",
+		Direction:       network.DirectionEgress,
+		Proto:           6,
+		IfName:          "eth0",
+	})
+	if err := store.TakeSnapshot(tr); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{Tracker: tr, History: store, Logger: zap.NewNop()}
+	mux, hub := srv.buildHandler()
+	defer hub.closeAll()
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	resp1, err := http.Get(ts.URL + "/api/history?range=24h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag1 := resp1.Header.Get("ETag")
+	_ = resp1.Body.Close()
+	if !strings.HasPrefix(etag1, `W/"`) {
+		t.Fatalf("expected weak ETag, got %q", etag1)
+	}
+
+	// Record an idle snapshot (0 new bytes, additional durationMs in the SAME 5m bucket).
+	time.Sleep(5 * time.Millisecond)
+	if err := store.TakeSnapshot(tr); err != nil {
+		t.Fatal(err)
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/history?range=24h", nil)
+	req2.Header.Set("If-None-Match", etag1)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after DurationMs grew in bucket, got %d (ETag1=%q ETag2=%q)", resp2.StatusCode, etag1, resp2.Header.Get("ETag"))
+	}
+	if resp2.Header.Get("ETag") == etag1 {
+		t.Fatalf("expected ETag to change when DurationMs grew; still %q", etag1)
+	}
+}
+
+func TestLazyCompressedResponseWriterAllows1xxBefore200Body(t *testing.T) {
+	handler := withCompression(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Link", "</app.css>; rel=preload; as=style")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write([]byte(`{"ok":true}`)); err != nil {
+			t.Errorf("Write after 103 Early Hints failed: %v", err)
+		}
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	body, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || string(body) != `{"ok":true}` {
+		t.Fatalf("unexpected decoded body=%q err=%v", string(body), err)
+	}
+}
+
+func TestServerRunShutdownClean(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &Server{Addr: "127.0.0.1", Port: 0, Logger: zap.NewNop()}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Run(ctx)
+	}()
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Server.Run returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Run timed out waiting to shut down")
 	}
 }

@@ -86,6 +86,8 @@ type DNSSniffer struct {
 	module  *bpf.Module
 	prog    *bpf.BPFProg
 	sockFd  int
+	wakeR   int
+	wakeW   int
 	stopped bool
 
 	done chan struct{}
@@ -101,6 +103,8 @@ func NewDNSSniffer(resolver *Resolver, iface string, logger *zap.Logger) *DNSSni
 		logger:   logger,
 		iface:    iface,
 		sockFd:   -1,
+		wakeR:    -1,
+		wakeW:    -1,
 	}
 }
 
@@ -165,11 +169,30 @@ func (s *DNSSniffer) Start(ctx context.Context, bpfPath string) error {
 		return fmt.Errorf("bind dns sniffer socket (ifindex=%d): %w", ifindex, err)
 	}
 
+	// Create a non-blocking wakeup pipe so Stop() can interrupt Poll() immediately
+	// without closing sockFd while run() is still alive (prevents Linux FD reuse race).
+	var wakeFds [2]int
+	if err := unix.Pipe2(wakeFds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		_ = syscall.Close(fd)
+		module.Close()
+		return fmt.Errorf("create dns sniffer wakeup pipe: %w", err)
+	}
+
 	done := make(chan struct{})
 	s.mu.Lock()
+	if s.done != nil && !s.stopped {
+		s.mu.Unlock()
+		_ = syscall.Close(wakeFds[0])
+		_ = syscall.Close(wakeFds[1])
+		_ = syscall.Close(fd)
+		module.Close()
+		return errors.New("dns sniffer already started")
+	}
 	s.module = module
 	s.prog = prog
 	s.sockFd = fd
+	s.wakeR = wakeFds[0]
+	s.wakeW = wakeFds[1]
 	s.stopped = false
 	s.done = done
 	s.mu.Unlock()
@@ -182,16 +205,20 @@ func (s *DNSSniffer) Start(ctx context.Context, bpfPath string) error {
 		zap.String("interface", target),
 		zap.String("bpf_path", bpfPath))
 
-	go s.run(ctx, fd, done)
+	go s.run(ctx, fd, wakeFds[0], done)
 	return nil
 }
 
-func (s *DNSSniffer) run(ctx context.Context, fd int, done chan struct{}) {
+func (s *DNSSniffer) run(ctx context.Context, fd int, wakeR int, done chan struct{}) {
 	defer close(done)
 	defer s.closeResources()
 
 	buf := make([]byte, recvBufferSize)
 	consecutiveErrs := 0
+	pfds := []unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(wakeR), Events: unix.POLLIN},
+	}
 
 	for {
 		if ctx.Err() != nil || s.isStopped() {
@@ -199,7 +226,32 @@ func (s *DNSSniffer) run(ctx context.Context, fd int, done chan struct{}) {
 			return
 		}
 
-		n, from, err := syscall.Recvfrom(fd, buf, 0)
+		pfds[0].Revents = 0
+		pfds[1].Revents = 0
+		ready, pollErr := unix.Poll(pfds, 250)
+		if pollErr != nil {
+			if errors.Is(pollErr, syscall.EINTR) {
+				continue
+			}
+			if ctx.Err() != nil || s.isStopped() {
+				return
+			}
+			s.logger.Warn("DNS sniffer poll error; stopping", zap.Error(pollErr))
+			return
+		}
+		if ctx.Err() != nil || s.isStopped() || pfds[1].Revents != 0 {
+			s.logger.Info("DNS sniffer stopping")
+			return
+		}
+		if ready == 0 || pfds[0].Revents == 0 {
+			continue
+		}
+		if pfds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 && pfds[0].Revents&unix.POLLIN == 0 {
+			s.logger.Warn("DNS sniffer socket closed or interface down; stopping")
+			return
+		}
+
+		n, from, err := syscall.Recvfrom(fd, buf, syscall.MSG_DONTWAIT)
 		if err != nil {
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
 				consecutiveErrs = 0
@@ -248,8 +300,12 @@ func (s *DNSSniffer) isStopped() bool {
 func (s *DNSSniffer) closeResources() {
 	s.mu.Lock()
 	fd := s.sockFd
+	wakeR := s.wakeR
+	wakeW := s.wakeW
 	mod := s.module
 	s.sockFd = -1
+	s.wakeR = -1
+	s.wakeW = -1
 	s.module = nil
 	s.prog = nil
 	s.stopped = true
@@ -258,21 +314,34 @@ func (s *DNSSniffer) closeResources() {
 	if fd >= 0 {
 		_ = syscall.Close(fd)
 	}
+	if wakeR >= 0 {
+		_ = syscall.Close(wakeR)
+	}
+	if wakeW >= 0 {
+		_ = syscall.Close(wakeW)
+	}
 	if mod != nil {
 		mod.Close()
 	}
 }
 
-// Stop closes the sniffer socket and BPF module and waits for the reader goroutine to exit.
+// Stop signals the sniffer loop via the wakeup pipe and waits for run() to exit and
+// close its own socket FD and BPF module, eliminating any Linux FD reuse race.
 func (s *DNSSniffer) Stop() {
 	s.mu.Lock()
+	s.stopped = true
+	wakeW := s.wakeW
 	done := s.done
 	s.mu.Unlock()
 
-	s.closeResources()
+	if wakeW >= 0 {
+		_, _ = syscall.Write(wakeW, []byte{1})
+	}
 
 	if done != nil {
 		<-done
+	} else {
+		s.closeResources()
 	}
 }
 

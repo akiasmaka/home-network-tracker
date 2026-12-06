@@ -2,6 +2,9 @@ export type ThemeOverride = "light" | "dark" | null
 
 const STORAGE_KEY = "color-scheme"
 
+// In-memory fallback so toggling still flips cleanly when localStorage is blocked/throws.
+let memoryOverride: ThemeOverride | undefined
+
 function getMeta(): HTMLMetaElement | null {
   return document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
 }
@@ -17,15 +20,27 @@ export function readStoredOverride(): ThemeOverride {
   try {
     const val = window.localStorage.getItem(STORAGE_KEY)
     if (val === "light" || val === "dark") {
+      memoryOverride = val
       return val
     }
+    memoryOverride = null
+    return null
   } catch {
-    // Ignore storage access errors (e.g. blocked site data).
+    // Storage access blocked (e.g. private browsing / blocked site data):
+    // fall back to in-memory state or the current <meta name="color-scheme"> content.
+    if (memoryOverride !== undefined) {
+      return memoryOverride
+    }
+    const metaVal = getMeta()?.content
+    if (metaVal === "light" || metaVal === "dark") {
+      return metaVal
+    }
+    return null
   }
-  return null
 }
 
 export function applyColorScheme(override: ThemeOverride): void {
+  memoryOverride = override
   const meta = getMeta()
   if (meta) {
     meta.content = override ?? "light dark"

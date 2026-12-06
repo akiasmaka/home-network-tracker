@@ -315,3 +315,115 @@ func TestHistoryStoreLifecycleRaceFree(t *testing.T) {
 		t.Fatalf("store.Close failed: %v", err)
 	}
 }
+
+func TestDownsampleAdditiveOnClockStepBackAndSameMsSnapshot(t *testing.T) {
+	db, err := OpenDB(filepath.Join(t.TempDir(), "additive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	nowMs := int64(1_700_000_000_000/fiveMinMs) * fiveMinMs
+	bucketStart := nowMs - 2*oneHourMs
+
+	// Two InsertSnapshot calls landing on the exact same millisecond must sum deltas rather than overwrite.
+	if err := db.InsertSnapshot(Snapshot{
+		Timestamp:     bucketStart,
+		Summary:       Summary{TotalConnections: 1},
+		BytesInDelta:  100,
+		BytesOutDelta: 200,
+		DurationMs:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertSnapshot(Snapshot{
+		Timestamp:     bucketStart,
+		Summary:       Summary{TotalConnections: 2},
+		BytesInDelta:  300,
+		BytesOutDelta: 400,
+		DurationMs:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Downsample(nowMs); err != nil {
+		t.Fatalf("first Downsample failed: %v", err)
+	}
+	if err := db.Prune(nowMs, 7*oneDayMs); err != nil {
+		t.Fatalf("Prune failed: %v", err)
+	}
+
+	// Simulate an NTP backward clock step adding a late raw snapshot into the already-downsampled bucket.
+	if err := db.InsertSnapshot(Snapshot{
+		Timestamp:     bucketStart + 5000,
+		Summary:       Summary{TotalConnections: 3},
+		BytesInDelta:  500,
+		BytesOutDelta: 600,
+		DurationMs:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Downsample(nowMs); err != nil {
+		t.Fatalf("second Downsample failed: %v", err)
+	}
+	if err := db.Prune(nowMs, 7*oneDayMs); err != nil {
+		t.Fatalf("second Prune failed: %v", err)
+	}
+
+	points, err := db.QueryHistoryPoints(6*time.Hour, nowMs)
+	if err != nil {
+		t.Fatalf("QueryHistoryPoints failed: %v", err)
+	}
+	if len(points) != 1 {
+		t.Fatalf("expected 1 merged bucket point, got %d: %+v", len(points), points)
+	}
+	// Total must be (100+300+500)=900 in, (200+400+600)=1200 out, 3000ms duration.
+	if points[0].BytesIn != 900 || points[0].BytesOut != 1200 || points[0].DurationMs != 3000 {
+		t.Fatalf("expected additive merge (900/1200/3000ms), got %+v", points[0])
+	}
+}
+
+func TestFlushConnectionsRestoresDirtyOnErrorAndDoubleStartTickerSafe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ct := tracker.NewConnectionTracker(ctx, tracker.Config{
+		DisableDocker:     true,
+		DisableDNSSniffer: true,
+	}, zap.NewNop())
+	defer ct.Close()
+
+	store, err := NewHistoryStore(filepath.Join(t.TempDir(), "restore.db"), time.Hour, 15*time.Millisecond, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AttachTracker(ct)
+
+	// Starting the ticker twice must cancel the prior ticker cleanly without leaking goroutines.
+	store.StartSnapshotTicker(ctx, ct)
+	store.StartSnapshotTicker(ctx, ct)
+	time.Sleep(35 * time.Millisecond)
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close failed: %v", err)
+	}
+
+	// StartSnapshotTicker after Close must be a safe no-op.
+	store.StartSnapshotTicker(ctx, ct)
+
+	// With DB closed, FlushConnections fails and must restore drained dirty entries so nothing is silently lost.
+	ct.Store(tracker.ConnectionKey{42}, tracker.Connection{
+		ConnectionStats: tracker.ConnectionStats{Packets: 3, Bytes: 300},
+		Saddr:           "10.0.0.1",
+		Daddr:           "8.8.8.8",
+		Direction:       network.DirectionEgress,
+		Proto:           17,
+	})
+	if err := store.FlushConnections(); err == nil {
+		t.Fatal("expected FlushConnections to fail on closed DB")
+	}
+	upserts, _ := ct.DrainDirty()
+	if len(upserts) != 1 {
+		t.Fatalf("expected failed FlushConnections to restore dirty connection, got %d", len(upserts))
+	}
+}

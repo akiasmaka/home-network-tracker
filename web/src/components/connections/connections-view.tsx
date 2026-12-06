@@ -68,13 +68,18 @@ export const ConnectionsView = memo(
     }
 
     // Debounce search queries so typing does not hammer /api/connections on every keystroke.
+    // Skip scheduling when searchInput already equals debouncedSearch (e.g. initial mount or reset)
+    // so an idle timer never snaps a user's pagination back to page 0.
     useEffect(() => {
+      if (searchInput === debouncedSearch) {
+        return
+      }
       const timer = window.setTimeout(() => {
         setDebouncedSearch(searchInput)
         setPageIndex(0)
       }, SEARCH_DEBOUNCE_MS)
       return () => window.clearTimeout(timer)
-    }, [searchInput])
+    }, [searchInput, debouncedSearch])
 
     const handleInterfaceChange = useCallback((value: string) => {
       setInterfaceFilter(value)
@@ -163,8 +168,16 @@ export const ConnectionsView = memo(
       ]
     )
 
-    const { connections, total, loading } = useConnections(filters)
+    // Clamp pageIndex when live connection totals shrink (e.g. TTL expiration/eviction)
+    // so the table never gets stuck rendering an empty out-of-bounds page.
+    const handleTotalChange = useCallback((nextTotal: number) => {
+      const nextPageCount = Math.max(1, Math.ceil(nextTotal / PAGE_SIZE))
+      setPageIndex((prev) => (prev >= nextPageCount ? nextPageCount - 1 : prev))
+    }, [])
+
+    const { connections, total, loading } = useConnections(filters, true, handleTotalChange)
     const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+    const effectivePageIndex = Math.min(pageIndex, pageCount - 1)
 
     // Keep detail dialog synchronized with live refreshed rows when open.
     const selectedConnection = useMemo(() => {
@@ -267,7 +280,7 @@ export const ConnectionsView = memo(
               onSearchChange={setSearchInput}
               sorting={sorting}
               onSortingChange={handleSortingChange}
-              pageIndex={pageIndex}
+              pageIndex={effectivePageIndex}
               pageCount={pageCount}
               totalRows={total}
               onPageChange={(nextPage) =>

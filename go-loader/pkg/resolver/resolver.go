@@ -164,6 +164,11 @@ func (c *ttlCache) evictLocked(now time.Time) {
 	}
 }
 
+type ptrJob struct {
+	ip  string
+	gen uint64
+}
+
 // Resolver provides non-blocking cached hostname resolution backed by
 // /etc/hosts, per-cgroup and global passive DNS/mDNS sniffing, and a prioritized
 // asynchronous bounded PTR worker pool.
@@ -181,9 +186,10 @@ type Resolver struct {
 	ptrLookup func(ctx context.Context, ip string) ([]string, error)
 
 	inflightMu       sync.Mutex
-	inflight         map[string]struct{}
-	priorityPtrQueue chan string
-	ptrQueue         chan string
+	inflight         map[string]uint64
+	nextGen          uint64
+	priorityPtrQueue chan ptrJob
+	ptrQueue         chan ptrJob
 
 	cbMu         sync.RWMutex
 	onResolve    OnResolveFunc
@@ -191,6 +197,7 @@ type Resolver struct {
 
 	snifferMu sync.Mutex
 	sniffer   *DNSSniffer
+	closed    bool
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -234,9 +241,9 @@ func newResolverWithLookup(
 		ptrCache:           newTTLCache(maxEntries),
 		logger:             logger,
 		ptrLookup:          ptrLookup,
-		inflight:           make(map[string]struct{}),
-		priorityPtrQueue:   make(chan string, priorityPtrQueueCap),
-		ptrQueue:           make(chan string, ptrQueueCapacity),
+		inflight:           make(map[string]uint64),
+		priorityPtrQueue:   make(chan ptrJob, priorityPtrQueueCap),
+		ptrQueue:           make(chan ptrJob, ptrQueueCapacity),
 		cancel:             cancel,
 	}
 	r.loadHostsFile("/etc/hosts")
@@ -271,12 +278,24 @@ func (r *Resolver) SetCallbacks(onResolve OnResolveFunc, onPassiveDNS OnPassiveD
 // StartDNSSniffer starts a single passive DNS sniffer socket covering all host interfaces
 // (or a specific interface if iface is non-empty).
 func (r *Resolver) StartDNSSniffer(ctx context.Context, iface string, bpfPath string) error {
+	r.snifferMu.Lock()
+	if r.closed {
+		r.snifferMu.Unlock()
+		return errors.New("resolver is closed")
+	}
+	r.snifferMu.Unlock()
+
 	sniffer := NewDNSSniffer(r, iface, r.logger)
 	if err := sniffer.Start(ctx, bpfPath); err != nil {
 		return err
 	}
 
 	r.snifferMu.Lock()
+	if r.closed {
+		r.snifferMu.Unlock()
+		sniffer.Stop()
+		return errors.New("resolver is closed")
+	}
 	old := r.sniffer
 	r.sniffer = sniffer
 	r.snifferMu.Unlock()
@@ -300,7 +319,15 @@ func (r *Resolver) StopDNSSniffer() {
 
 // Close stops the DNS sniffer, cancels background workers, and waits for them to exit.
 func (r *Resolver) Close() {
-	r.StopDNSSniffer()
+	r.snifferMu.Lock()
+	r.closed = true
+	s := r.sniffer
+	r.sniffer = nil
+	r.snifferMu.Unlock()
+
+	if s != nil {
+		s.Stop()
+	}
 	if r.cancel != nil {
 		r.cancel()
 	}
@@ -433,6 +460,40 @@ func (r *Resolver) LookupCachedForCgroup(cgroupID uint64, ip string) ([]string, 
 	return nil, false
 }
 
+// lookupPTRCached checks non-cgroup-scoped resolution sources (/etc/hosts, PTR cache,
+// and special unresolvable IPs) without leaking another cgroup's passive DNS mapping.
+func (r *Resolver) lookupPTRCached(canonical string) ([]string, bool) {
+	if canonical == "" {
+		return nil, true
+	}
+	if hosts := r.lookupHosts(canonical); len(hosts) > 0 {
+		return hosts, true
+	}
+	now := time.Now()
+	if hosts, neg, ok := r.ptrCache.get(canonical, now); ok {
+		if neg {
+			return nil, true
+		}
+		return hosts, true
+	}
+	if isUnresolvableSpecialIP(canonical) {
+		return nil, true
+	}
+	return nil, false
+}
+
+// IsInflight reports whether an async PTR lookup for ip is currently queued or running.
+func (r *Resolver) IsInflight(ip string) bool {
+	canonical := canonicalIP(ip)
+	if canonical == "" {
+		return false
+	}
+	r.inflightMu.Lock()
+	_, pending := r.inflight[canonical]
+	r.inflightMu.Unlock()
+	return pending
+}
+
 // EnqueueLookup schedules an asynchronous PTR lookup if the IP is not already
 // cached (positively or negatively) and not already in flight. Never blocks.
 // Returns (cachedHosts, status): when status == EnqueueCached, cachedHosts holds any resolved names.
@@ -441,21 +502,29 @@ func (r *Resolver) EnqueueLookup(ip string) ([]string, EnqueueStatus) {
 	if canonical == "" {
 		return nil, EnqueueCached
 	}
-	if hosts, resolved := r.LookupCached(canonical); resolved {
+	if hosts, resolved := r.lookupPTRCached(canonical); resolved {
 		return hosts, EnqueueCached
 	}
+
+	// Compute priority outside inflightMu to preserve strict lock hierarchy.
+	priority := r.isPriorityIP(canonical)
 
 	r.inflightMu.Lock()
 	if _, pending := r.inflight[canonical]; pending {
 		r.inflightMu.Unlock()
 		return nil, EnqueueQueued
 	}
-	r.inflight[canonical] = struct{}{}
-	r.inflightMu.Unlock()
 
-	if r.isPriorityIP(canonical) {
+	r.nextGen++
+	job := ptrJob{ip: canonical, gen: r.nextGen}
+
+	// Perform non-blocking channel push while holding inflightMu so inflight[ip] is
+	// never transiently visible for a lookup that gets dropped on a full queue.
+	if priority {
 		select {
-		case r.priorityPtrQueue <- canonical:
+		case r.priorityPtrQueue <- job:
+			r.inflight[canonical] = job.gen
+			r.inflightMu.Unlock()
 			return nil, EnqueueQueued
 		default:
 			// Priority queue full; fall through to standard queue.
@@ -463,12 +532,11 @@ func (r *Resolver) EnqueueLookup(ip string) ([]string, EnqueueStatus) {
 	}
 
 	select {
-	case r.ptrQueue <- canonical:
+	case r.ptrQueue <- job:
+		r.inflight[canonical] = job.gen
+		r.inflightMu.Unlock()
 		return nil, EnqueueQueued
 	default:
-		// Queue full; drop rather than blocking the packet accounting path.
-		r.inflightMu.Lock()
-		delete(r.inflight, canonical)
 		r.inflightMu.Unlock()
 		return nil, EnqueueDropped
 	}
@@ -519,8 +587,8 @@ func (r *Resolver) ptrWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ip := <-r.priorityPtrQueue:
-			r.resolvePTR(ctx, ip)
+		case job := <-r.priorityPtrQueue:
+			r.resolvePTR(ctx, job)
 			continue
 		default:
 		}
@@ -528,18 +596,19 @@ func (r *Resolver) ptrWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ip := <-r.priorityPtrQueue:
-			r.resolvePTR(ctx, ip)
-		case ip := <-r.ptrQueue:
-			r.resolvePTR(ctx, ip)
+		case job := <-r.priorityPtrQueue:
+			r.resolvePTR(ctx, job)
+		case job := <-r.ptrQueue:
+			r.resolvePTR(ctx, job)
 		}
 	}
 }
 
-func (r *Resolver) resolvePTR(ctx context.Context, ip string) {
-	// Re-check cache in case passive DNS resolved this IP while queued.
-	if hosts, resolved := r.LookupCached(ip); resolved {
-		r.clearInflight(ip)
+func (r *Resolver) resolvePTR(ctx context.Context, job ptrJob) {
+	ip := job.ip
+	// Re-check PTR/hosts cache only (never cross-cgroup passive DNS) to preserve cgroup isolation.
+	if hosts, resolved := r.lookupPTRCached(ip); resolved {
+		r.clearInflight(ip, job.gen)
 		r.notifyResolve(ip, hosts, true)
 		return
 	}
@@ -549,7 +618,7 @@ func (r *Resolver) resolvePTR(ctx context.Context, ip string) {
 
 	rawNames, err := r.ptrLookup(lookupCtx, ip)
 	if ctx.Err() != nil {
-		r.clearInflight(ip)
+		r.clearInflight(ip, job.gen)
 		return
 	}
 
@@ -557,40 +626,33 @@ func (r *Resolver) resolvePTR(ctx context.Context, ip string) {
 	now := time.Now()
 	if err == nil && len(names) > 0 {
 		r.ptrCache.set(ip, names, positiveCacheTTL, false, now)
-		r.clearInflight(ip)
+		r.clearInflight(ip, job.gen)
 		r.logger.Debug("Async PTR resolved", zap.String("ip", ip), zap.Strings("hostnames", names))
-		// If passive DNS observed a forward domain while PTR was in flight, prefer it.
-		if passiveHosts, _, ok := r.passiveCache.get(ip, now); ok && len(passiveHosts) > 0 {
-			r.notifyResolve(ip, passiveHosts, true)
-			return
-		}
 		r.notifyResolve(ip, names, true)
 		return
 	}
 
 	if fallback := r.localHostFallback(ip); len(fallback) > 0 {
 		r.ptrCache.set(ip, fallback, positiveCacheTTL, false, now)
-		r.clearInflight(ip)
+		r.clearInflight(ip, job.gen)
 		r.logger.Debug("Async PTR fell back to local hostname", zap.String("ip", ip), zap.Strings("hostnames", fallback))
 		r.notifyResolve(ip, fallback, true)
 		return
 	}
 
 	r.ptrCache.set(ip, nil, negativeTTLForError(err), true, now)
-	r.clearInflight(ip)
+	r.clearInflight(ip, job.gen)
 	if err != nil {
 		r.logger.Debug("Async PTR lookup missed", zap.String("ip", ip), zap.Error(err))
-	}
-	if passiveHosts, _, ok := r.passiveCache.get(ip, now); ok && len(passiveHosts) > 0 {
-		r.notifyResolve(ip, passiveHosts, true)
-		return
 	}
 	r.notifyResolve(ip, nil, true)
 }
 
-func (r *Resolver) clearInflight(ip string) {
+func (r *Resolver) clearInflight(ip string, gen uint64) {
 	r.inflightMu.Lock()
-	delete(r.inflight, ip)
+	if cur, ok := r.inflight[ip]; ok && cur == gen {
+		delete(r.inflight, ip)
+	}
 	r.inflightMu.Unlock()
 }
 

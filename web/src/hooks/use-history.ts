@@ -53,12 +53,13 @@ export const useHistory = (range: string, paused = false) => {
         }
 
         const etag = response.headers.get("ETag")
-        if (etag) {
-          etagRef.current = etag
-        }
-
         const payload = (await response.json()) as HistoryPoint[] | null
         if (active && currentController === controller) {
+          // Commit ETag only after body parsing succeeds and points are updated so an aborted
+          // fetch never poisons etagRef and freezes empty/old-range points behind a 304.
+          if (etag) {
+            etagRef.current = etag
+          }
           setPoints(payload ?? [])
           setLoadedRange(range)
         }

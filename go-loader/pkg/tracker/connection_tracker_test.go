@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/containermeta"
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/network"
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/resolver"
 	"go.uber.org/zap"
@@ -497,5 +498,185 @@ func TestNegativePTRFinalizesConnectionAndSeededDoesNotStorm(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if ptrCalls.Load() != 2 {
 		t.Fatalf("expected exactly 2 PTR calls (one per IP), got %d", ptrCalls.Load())
+	}
+}
+
+func TestCgroupPassiveDNSNotBypassedByPTRWorker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	releasePTR := make(chan struct{})
+	customRes := resolver.NewResolverWithLookup(ctx, zap.NewNop(), 128, func(c context.Context, _ string) ([]string, error) {
+		select {
+		case <-releasePTR:
+			return []string{"shared-cdn.ptr.example."}, nil
+		case <-c.Done():
+			return nil, c.Err()
+		}
+	})
+	defer customRes.Close()
+
+	ct := NewConnectionTracker(ctx, Config{
+		ExpirationDuration: time.Hour,
+		CheckInterval:      time.Hour,
+		MaxEntries:         100,
+		DisableDocker:      true,
+		DisableDNSSniffer:  true,
+		Resolver:           customRes,
+	}, zap.NewNop())
+	defer ct.Close()
+
+	sharedIP := "203.0.113.21"
+	// Container A (cgroup 100) connects to sharedIP before any DNS is cached; queues PTR.
+	kA := ConnectionKey{101}
+	ct.Store(kA, Connection{
+		ConnectionStats: ConnectionStats{Packets: 1, Bytes: 100},
+		Saddr:           "10.0.0.10",
+		Daddr:           sharedIP,
+		CgroupID:        100,
+		Direction:       network.DirectionEgress,
+		Proto:           6,
+		Type:            network.IPV4,
+	})
+
+	// Container B (cgroup 200) resolves beta.example.com -> sharedIP.
+	// onPassiveDNS must skip Container A, AND the in-flight PTR worker must NOT stamp beta.example.com onto Container A!
+	customRes.RecordPassiveDNSForCgroup(200, net.ParseIP(sharedIP), "beta.example.com")
+	close(releasePTR)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, c := range ct.SnapshotConnections() {
+			if c.CgroupID == 100 && len(c.DHost) == 1 && c.DHost[0] != "" {
+				if c.DHost[0] == "beta.example.com" {
+					t.Fatalf("cgroup 100 was contaminated by cgroup 200 passive DNS: %v", c.DHost)
+				}
+				if c.DHost[0] != "shared-cdn.ptr.example" {
+					t.Fatalf("expected PTR fallback shared-cdn.ptr.example, got %v", c.DHost)
+				}
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for cgroup 100 PTR resolution; conns=%+v", ct.SnapshotConnections())
+}
+
+func TestRestoreDirtyAndRestoreIntervalDeltas(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ct := NewConnectionTracker(ctx, Config{
+		ExpirationDuration: time.Hour,
+		CheckInterval:      time.Hour,
+		MaxEntries:         100,
+		DisableDocker:      true,
+		DisableDNSSniffer:  true,
+	}, zap.NewNop())
+	defer ct.Close()
+
+	k1 := ConnectionKey{1}
+	ct.Store(k1, Connection{
+		ConnectionStats: ConnectionStats{Packets: 5, Bytes: 500},
+		Saddr:           "10.0.0.1",
+		Daddr:           "1.1.1.1",
+		Direction:       network.DirectionEgress,
+		Proto:           6,
+		Type:            network.IPV4,
+	})
+
+	// Simulate failed snapshot write: drain deltas and restore them.
+	d := ct.DrainIntervalDeltas()
+	if d.BytesOut != 500 || d.PacketsOut != 5 {
+		t.Fatalf("unexpected drained deltas: %+v", d)
+	}
+	ct.RestoreIntervalDeltas(d)
+	d2 := ct.DrainIntervalDeltas()
+	if d2.BytesOut != 500 || d2.PacketsOut != 5 {
+		t.Fatalf("expected restored deltas (500/5), got %+v", d2)
+	}
+
+	// Simulate failed FlushConnections: drain dirty, restore, verify re-drained.
+	upserts, deletes := ct.DrainDirty()
+	if len(upserts) != 1 || len(deletes) != 0 {
+		t.Fatalf("expected 1 upsert, got upserts=%d deletes=%d", len(upserts), len(deletes))
+	}
+	ct.RestoreDirty(upserts, deletes)
+	upserts2, _ := ct.DrainDirty()
+	if len(upserts2) != 1 {
+		t.Fatalf("expected restored dirty entry to be re-drained, got %d", len(upserts2))
+	}
+}
+
+func TestContainerMetadataPreservedOnExitAndSeedRespectsMaxEntries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ct := NewConnectionTracker(ctx, Config{
+		ExpirationDuration: time.Hour,
+		CheckInterval:      time.Hour,
+		MaxEntries:         3,
+		DisableDocker:      true,
+		DisableDNSSniffer:  true,
+	}, zap.NewNop())
+	defer ct.Close()
+
+	k := ConnectionKey{11}
+	ctr := &containermeta.ContainerInfo{ID: "ctr-1", Name: "worker", Image: "alpine:3.21", Pid: 42}
+	ct.Store(k, Connection{
+		ConnectionStats: ConnectionStats{Packets: 2, Bytes: 200},
+		Saddr:           "172.17.0.2",
+		Daddr:           "1.1.1.1",
+		IfIndex:         43,
+		IfName:          "vethabc123",
+		CgroupID:        999,
+		Direction:       network.DirectionEgress,
+		Proto:           6,
+		Type:            network.IPV4,
+		Container:       ctr,
+	})
+
+	// Simulate trailing packet after container disappeared from Docker list (v.Container == nil).
+	ct.Store(k, Connection{
+		ConnectionStats: ConnectionStats{Packets: 1, Bytes: 100},
+		Saddr:           "172.17.0.2",
+		Daddr:           "1.1.1.1",
+		IfIndex:         2,
+		IfName:          "eth0",
+		CgroupID:        999,
+		Direction:       network.DirectionEgress,
+		Proto:           6,
+		Type:            network.IPV4,
+		Container:       nil,
+	})
+
+	conns := ct.SnapshotConnections()
+	if len(conns) != 1 {
+		t.Fatalf("expected 1 connection, got %d", len(conns))
+	}
+	if conns[0].Container == nil || conns[0].Container.Name != "worker" {
+		t.Fatalf("expected preserved container metadata, got %+v", conns[0].Container)
+	}
+	if conns[0].IfIndex != 43 || conns[0].IfName != "vethabc123" {
+		t.Fatalf("expected preserved host veth (43, vethabc123), got (%d, %q)", conns[0].IfIndex, conns[0].IfName)
+	}
+	if conns[0].Bytes != 300 || conns[0].Packets != 3 {
+		t.Fatalf("expected accumulated 300 bytes / 3 packets, got %+v", conns[0].ConnectionStats)
+	}
+
+	// Seeding more than MaxEntries must enforce the cap cleanly.
+	now := time.Now().UnixMilli()
+	entries := make([]Entry, 5)
+	keys := make([]ConnectionKey, 5)
+	for i := 0; i < 5; i++ {
+		keys[i] = ConnectionKey{byte(20 + i)}
+		entries[i] = Entry{
+			Connection:  Connection{Saddr: "10.0.0.1", Daddr: "10.0.0.2", Proto: 6, Type: network.IPV4},
+			LastUpdated: now - int64(i*1000),
+		}
+	}
+	ct.SeedEntries(entries, keys)
+	if got := len(ct.SnapshotConnections()); got > 3 {
+		t.Fatalf("expected SeedEntries to respect MaxEntries=3, got %d", got)
 	}
 }

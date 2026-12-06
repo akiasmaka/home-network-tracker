@@ -94,14 +94,17 @@ const App = () => {
   // Wrap SPA tab switches in View Transitions API (with progressive fallback + focus routing).
   const navigateToTab = useCallback(
     (nextTab: TabId, preset: Omit<ConnectionsPreset, "token"> | null = null) => {
-      const nextPreset = preset ? { ...preset, token: ++navTokenRef.current } : null
+      const transitionToken = ++navTokenRef.current
+      const nextPreset = preset ? { ...preset, token: transitionToken } : null
       const applyUpdate = () => {
         setConnectionsPreset(nextPreset)
         setActiveTab(nextTab)
       }
 
       const focusHeading = () => {
-        headingRef.current?.focus({ preventScroll: true })
+        if (transitionToken === navTokenRef.current) {
+          headingRef.current?.focus({ preventScroll: true })
+        }
       }
 
       const doc = document as Document & {
@@ -117,7 +120,9 @@ const App = () => {
       const transition = doc.startViewTransition(() => {
         flushSync(applyUpdate)
       })
-      void transition.finished.finally(focusHeading)
+      // Swallow AbortError/InvalidStateError rejections when overlapping navigations skip
+      // an in-flight transition, and route focus only for the latest navigation token.
+      void transition.finished.catch(() => undefined).finally(focusHeading)
     },
     []
   )

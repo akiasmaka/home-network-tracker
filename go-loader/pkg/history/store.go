@@ -190,8 +190,13 @@ func (d *DB) InsertSnapshot(snap Snapshot) error {
 	}
 
 	_, err = d.db.Exec(
-		`INSERT OR REPLACE INTO snapshots_raw (timestamp, summary, bytes_in_delta, bytes_out_delta, duration_ms)
-		 VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO snapshots_raw (timestamp, summary, bytes_in_delta, bytes_out_delta, duration_ms)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(timestamp) DO UPDATE SET
+		   summary = excluded.summary,
+		   bytes_in_delta = snapshots_raw.bytes_in_delta + excluded.bytes_in_delta,
+		   bytes_out_delta = snapshots_raw.bytes_out_delta + excluded.bytes_out_delta,
+		   duration_ms = snapshots_raw.duration_ms + excluded.duration_ms`,
 		snap.Timestamp,
 		string(summaryJSON),
 		int64(snap.BytesInDelta),
@@ -390,7 +395,7 @@ func (d *DB) aggregateSQL(srcTable, dstTable string, cutoff, bucketMs int64) err
 	defer tx.Rollback()
 
 	insertQuery := fmt.Sprintf(`
-		INSERT OR REPLACE INTO %s (timestamp, summary, bytes_in_delta, bytes_out_delta, duration_ms)
+		INSERT INTO %s (timestamp, summary, bytes_in_delta, bytes_out_delta, duration_ms)
 		SELECT
 			agg.bucket_ts,
 			src.summary,
@@ -408,8 +413,13 @@ func (d *DB) aggregateSQL(srcTable, dstTable string, cutoff, bucketMs int64) err
 			WHERE timestamp < ?
 			GROUP BY bucket_ts
 		) agg
-		JOIN %s src ON src.timestamp = agg.max_ts`,
-		dstTable, srcTable, srcTable,
+		JOIN %s src ON src.timestamp = agg.max_ts
+		ON CONFLICT(timestamp) DO UPDATE SET
+			summary = excluded.summary,
+			bytes_in_delta = %s.bytes_in_delta + excluded.bytes_in_delta,
+			bytes_out_delta = %s.bytes_out_delta + excluded.bytes_out_delta,
+			duration_ms = %s.duration_ms + excluded.duration_ms`,
+		dstTable, srcTable, srcTable, dstTable, dstTable, dstTable,
 	)
 
 	if _, err := tx.Exec(insertQuery, bucketMs, bucketMs, cutoff); err != nil {

@@ -123,10 +123,14 @@ type HistoryStore struct {
 	connSaveInterval    time.Duration
 	maintenanceInterval time.Duration
 
+	snapMu  sync.Mutex
+	flushMu sync.Mutex
+
 	stateMu         sync.Mutex
 	lastSnapshotAt  time.Time
 	lastConnSave    time.Time
 	lastMaintenance time.Time
+	closed          bool
 
 	summaryMu     sync.RWMutex
 	latestSummary Summary
@@ -175,6 +179,7 @@ func (h *HistoryStore) AttachTracker(ct *tracker.ConnectionTracker) {
 // checkpoints the WAL, and closes SQLite cleanly.
 func (h *HistoryStore) Close() error {
 	h.stateMu.Lock()
+	h.closed = true
 	cancel := h.cancel
 	h.cancel = nil
 	h.stateMu.Unlock()
@@ -214,6 +219,8 @@ func (h *HistoryStore) TakeSnapshot(ct *tracker.ConnectionTracker) error {
 	if ct == nil {
 		return fmt.Errorf("tracker is nil")
 	}
+
+	h.snapMu.Lock()
 
 	now := time.Now()
 	nowMs := now.UnixMilli()
@@ -258,8 +265,12 @@ func (h *HistoryStore) TakeSnapshot(ct *tracker.ConnectionTracker) error {
 	}
 
 	if err := h.db.InsertSnapshot(snapshot); err != nil {
+		// Restore drained interval deltas so a transient SQLite failure never loses traffic bytes.
+		ct.RestoreIntervalDeltas(delta)
+		h.snapMu.Unlock()
 		return fmt.Errorf("insert snapshot: %w", err)
 	}
+	h.snapMu.Unlock()
 
 	if shouldSaveConns {
 		if err := h.FlushConnections(); err != nil {
@@ -269,9 +280,8 @@ func (h *HistoryStore) TakeSnapshot(ct *tracker.ConnectionTracker) error {
 
 	if shouldMaintain {
 		if err := h.db.Downsample(nowMs); err != nil {
-			h.l.Warn("Downsample failed", zap.Error(err))
-		}
-		if err := h.db.Prune(nowMs, h.retention.Milliseconds()); err != nil {
+			h.l.Warn("Downsample failed; skipping prune to preserve un-downsampled data", zap.Error(err))
+		} else if err := h.db.Prune(nowMs, h.retention.Milliseconds()); err != nil {
 			h.l.Warn("Prune failed", zap.Error(err))
 		}
 		if err := h.db.Checkpoint("PASSIVE"); err != nil {
@@ -287,11 +297,22 @@ func (h *HistoryStore) StartSnapshotTicker(parentCtx context.Context, ct *tracke
 	ctx, cancel := context.WithCancel(parentCtx)
 
 	h.stateMu.Lock()
+	if h.closed {
+		h.stateMu.Unlock()
+		cancel()
+		return
+	}
+	oldCancel := h.cancel
 	h.tracker = ct
 	h.cancel = cancel
+	// Increment WaitGroup inside stateMu so Close() can never race h.wg.Wait() with h.wg.Add(1).
+	h.wg.Add(1)
 	h.stateMu.Unlock()
 
-	h.wg.Add(1)
+	if oldCancel != nil {
+		oldCancel()
+	}
+
 	go func() {
 		defer h.wg.Done()
 		ticker := time.NewTicker(h.interval)
@@ -318,6 +339,9 @@ func (h *HistoryStore) GetHistoryPoints(rangeDuration time.Duration) ([]HistoryP
 
 // FlushConnections incrementally persists modified/deleted tracker entries and prunes expired rows.
 func (h *HistoryStore) FlushConnections() error {
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
+
 	h.stateMu.Lock()
 	ct := h.tracker
 	h.stateMu.Unlock()
@@ -328,7 +352,11 @@ func (h *HistoryStore) FlushConnections() error {
 
 	upserts, deletes := ct.DrainDirty()
 	expireBeforeMs := time.Now().Add(-ct.ExpirationDuration()).UnixMilli()
-	return h.db.SaveConnectionsDelta(upserts, deletes, expireBeforeMs)
+	if err := h.db.SaveConnectionsDelta(upserts, deletes, expireBeforeMs); err != nil {
+		ct.RestoreDirty(upserts, deletes)
+		return err
+	}
+	return nil
 }
 
 // SummarizeConnections aggregates live connection records into dashboard/WS summary metrics.

@@ -180,12 +180,16 @@ func NewConnectionTracker(parentCtx context.Context, cfg Config, l *zap.Logger) 
 	return ct
 }
 
-// Close stops background monitoring, the DNS sniffer, and async resolvers.
+// Close stops background monitoring, container discovery, the DNS sniffer, and async resolvers.
 func (m *ConnectionTracker) Close() {
 	if m.cancel != nil {
 		m.cancel()
 	}
 	m.wg.Wait()
+	if m.containerResolver != nil {
+		m.containerResolver.SetOnRefresh(nil)
+		m.containerResolver.Close()
+	}
 	if m.resolver != nil {
 		if m.ownsResolver {
 			m.resolver.Close()
@@ -285,10 +289,17 @@ func (m *ConnectionTracker) Store(k ConnectionKey, v Connection) {
 			v.DHost, dFinalized, enqueueDst = m.resolveOrQueueLocked(k, v.CgroupID, dIP, needDstHost)
 		}
 
-		if v.Container == nil {
+		if v.Container == nil && existing.Container != nil {
+			// Preserve container identity and resolved host veth if the container just stopped
+			// and dropped out of Docker metadata while final packets drained.
 			v.Container = existing.Container
-		}
-		if v.IfName == "" {
+			if existing.IfIndex != 0 {
+				v.IfIndex = existing.IfIndex
+			}
+			if existing.IfName != "" {
+				v.IfName = existing.IfName
+			}
+		} else if v.IfName == "" {
 			v.IfName = existing.IfName
 		}
 	} else {
@@ -422,6 +433,12 @@ func (m *ConnectionTracker) onPTRResolved(ip string, hostnames []string, final b
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// Do not let a delayed negative PTR completion wipe pendingByIP if a newer lookup
+	// for ip is already queued/in flight (e.g. after a negative-cache eviction).
+	if !resolved && final && m.resolver != nil && m.resolver.IsInflight(ip) {
+		return
+	}
+
 	waiters := m.pendingByIP[ip]
 	if len(waiters) == 0 {
 		return
@@ -534,6 +551,20 @@ func (m *ConnectionTracker) DrainIntervalDeltas() IntervalDelta {
 	return d
 }
 
+// RestoreIntervalDeltas adds previously drained deltas back into the accumulator when
+// persisting a snapshot fails, preventing silent traffic loss.
+func (m *ConnectionTracker) RestoreIntervalDeltas(d IntervalDelta) {
+	if d.BytesIn == 0 && d.BytesOut == 0 && d.PacketsIn == 0 && d.PacketsOut == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.deltas.BytesIn += d.BytesIn
+	m.deltas.BytesOut += d.BytesOut
+	m.deltas.PacketsIn += d.PacketsIn
+	m.deltas.PacketsOut += d.PacketsOut
+	m.mu.Unlock()
+}
+
 // DrainDirty returns all connections created/modified and keys deleted since the last flush.
 func (m *ConnectionTracker) DrainDirty() (upserts []KeyedEntry, deletes []ConnectionKey) {
 	m.mu.Lock()
@@ -558,6 +589,129 @@ func (m *ConnectionTracker) DrainDirty() (upserts []KeyedEntry, deletes []Connec
 	}
 
 	return upserts, deletes
+}
+
+// RestoreDirty re-queues upserts and deletes after a failed persistence attempt so the next
+// flush retries them, without clobbering newer state changes on the same keys.
+func (m *ConnectionTracker) RestoreDirty(upserts []KeyedEntry, deletes []ConnectionKey) {
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, item := range upserts {
+		if _, exists := m.entries[item.Key]; exists {
+			if _, isDeleted := m.deleted[item.Key]; !isDeleted {
+				m.dirty[item.Key] = struct{}{}
+			}
+		}
+	}
+	for _, k := range deletes {
+		if _, exists := m.entries[k]; !exists {
+			if _, isDirty := m.dirty[k]; !isDirty {
+				m.deleted[k] = struct{}{}
+			}
+		}
+	}
+}
+
+// BackfillContainers upgrades tracked entries whose CgroupID was initially unmapped
+// (e.g. cold container metadata cache) once Docker metadata becomes available, correcting
+// container labels and host veth interface attribution without splitting keys.
+func (m *ConnectionTracker) BackfillContainers(resolveIface func(rawIfIndex uint32, c *containermeta.ContainerInfo) (uint32, string)) int {
+	if m == nil || m.containerResolver == nil {
+		return 0
+	}
+
+	type candidate struct {
+		key       ConnectionKey
+		cgroupID  uint64
+		rawIfIdx  uint32
+		connType  int
+	}
+
+	m.mu.RLock()
+	var candidates []candidate
+	for k, entry := range m.entries {
+		if entry.Connection.Container == nil && entry.Connection.CgroupID != 0 {
+			candidates = append(candidates, candidate{
+				key:      k,
+				cgroupID: entry.Connection.CgroupID,
+				rawIfIdx: rawIfIndexFromKey(k, entry.Connection.Type, entry.Connection.IfIndex),
+				connType: entry.Connection.Type,
+			})
+		}
+	}
+	m.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	type upgrade struct {
+		key       ConnectionKey
+		container *containermeta.ContainerInfo
+		ifIdx     uint32
+		ifName    string
+	}
+	var upgrades []upgrade
+	for _, cand := range candidates {
+		info := m.containerResolver.LookupCgroupID(cand.cgroupID)
+		if info == nil {
+			continue
+		}
+		resIdx := cand.rawIfIdx
+		resName := ""
+		if resolveIface != nil {
+			resIdx, resName = resolveIface(cand.rawIfIdx, info)
+		}
+		upgrades = append(upgrades, upgrade{
+			key:       cand.key,
+			container: info,
+			ifIdx:     resIdx,
+			ifName:    resName,
+		})
+	}
+	if len(upgrades) == 0 {
+		return 0
+	}
+
+	updated := 0
+	m.mu.Lock()
+	for _, u := range upgrades {
+		entry, ok := m.entries[u.key]
+		if !ok || entry.Connection.Container != nil {
+			continue
+		}
+		entry.Connection.Container = u.container
+		if u.ifIdx != 0 {
+			entry.Connection.IfIndex = u.ifIdx
+		}
+		if u.ifName != "" {
+			entry.Connection.IfName = u.ifName
+		}
+		m.entries[u.key] = entry
+		m.dirty[u.key] = struct{}{}
+		delete(m.deleted, u.key)
+		updated++
+	}
+	m.mu.Unlock()
+	return updated
+}
+
+func rawIfIndexFromKey(k ConnectionKey, connType int, fallback uint32) uint32 {
+	switch connType {
+	case network.IPV4:
+		if parsed, err := network.ParseIPv4Key(k[:network.IPv4KeySize]); err == nil {
+			return parsed.IfIndex
+		}
+	case network.IPV6:
+		if parsed, err := network.ParseIPv6Key(k[:network.IPv6KeySize]); err == nil {
+			return parsed.IfIndex
+		}
+	}
+	return fallback
 }
 
 // SnapshotConnections returns a copy of all currently tracked connections.
@@ -648,12 +802,18 @@ func (m *ConnectionTracker) SeedEntries(entries []Entry, keys []ConnectionKey) i
 	}
 
 	m.mu.Lock()
+	nowMs := time.Now().UnixMilli()
 	for _, item := range valid {
+		if _, exists := m.entries[item.Key]; !exists && len(m.entries) >= m.maxEntries {
+			m.evictLocked(nowMs)
+		}
 		m.entries[item.Key] = item.Entry
+		delete(m.deleted, item.Key)
 	}
 	for _, k := range dirtyKeys {
 		if _, exists := m.entries[k]; exists {
 			m.dirty[k] = struct{}{}
+			delete(m.deleted, k)
 		}
 	}
 	m.mu.Unlock()

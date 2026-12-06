@@ -48,16 +48,27 @@ const buildQuery = (filters: ConnectionsFilters) => {
     return params.toString()
 }
 
-export const useConnections = (filters: ConnectionsFilters, enabled = true): UseConnectionsResult => {
+export const useConnections = (
+    filters: ConnectionsFilters,
+    enabled = true,
+    onTotal?: (total: number) => void,
+): UseConnectionsResult => {
     const [connections, setConnections] = useState<Connection[]>([])
     const [total, setTotal] = useState(0)
     const [loading, setLoading] = useState(false)
     const abortRef = useRef<AbortController | null>(null)
+    const onTotalRef = useRef(onTotal)
+
+    useEffect(() => {
+        onTotalRef.current = onTotal
+    }, [onTotal])
 
     const queryString = useMemo(() => buildQuery(filters), [filters])
 
     useEffect(() => {
         if (!enabled) {
+            abortRef.current?.abort()
+            abortRef.current = null
             return () => undefined
         }
 
@@ -79,8 +90,10 @@ export const useConnections = (filters: ConnectionsFilters, enabled = true): Use
 
                 const payload = (await response.json()) as ConnectionsResponse
                 if (active && abortRef.current === controller) {
+                    const nextTotal = payload?.total ?? 0
                     setConnections(payload?.data ?? [])
-                    setTotal(payload?.total ?? 0)
+                    setTotal(nextTotal)
+                    onTotalRef.current?.(nextTotal)
                 }
             } catch {
                 // Ignore aborted or failed requests.
@@ -102,5 +115,5 @@ export const useConnections = (filters: ConnectionsFilters, enabled = true): Use
         }
     }, [queryString, enabled])
 
-    return { connections, total, loading }
+    return { connections, total, loading: enabled && loading }
 }

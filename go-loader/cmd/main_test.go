@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/containermeta"
+	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/tracker"
 )
 
 func TestIfaceResolverPreventsContainerCollision(t *testing.T) {
@@ -137,5 +138,30 @@ func TestEnvHelpersAndLookupFallbackDetection(t *testing.T) {
 	}
 	if isLookupAndDeleteUnsupported(errors.New("other error")) {
 		t.Fatal("unexpected fallback for unrelated error")
+	}
+}
+
+func TestMapDrainerMonotonicDeltaAndLRUReset(t *testing.T) {
+	var d mapDrainer
+	key := tracker.ConnectionKey{7}
+
+	// First observation: delta equals full current counters.
+	if got := d.computeDelta(key, tracker.ConnectionStats{Packets: 10, Bytes: 1500}); got.Packets != 10 || got.Bytes != 1500 {
+		t.Fatalf("first delta = %+v, want {10 1500}", got)
+	}
+
+	// Monotonic increase across polls: exact difference, zero loss without deleting active key.
+	if got := d.computeDelta(key, tracker.ConnectionStats{Packets: 14, Bytes: 2100}); got.Packets != 4 || got.Bytes != 600 {
+		t.Fatalf("second delta = %+v, want {4 600}", got)
+	}
+
+	// Zero-traffic poll: zero delta.
+	if got := d.computeDelta(key, tracker.ConnectionStats{Packets: 14, Bytes: 2100}); got.Packets != 0 || got.Bytes != 0 {
+		t.Fatalf("idle delta = %+v, want {0 0}", got)
+	}
+
+	// Kernel LRU eviction + re-insertion causes curr < prev: reset cleanly to curr.
+	if got := d.computeDelta(key, tracker.ConnectionStats{Packets: 2, Bytes: 256}); got.Packets != 2 || got.Bytes != 256 {
+		t.Fatalf("post-eviction delta = %+v, want {2 256}", got)
 	}
 }

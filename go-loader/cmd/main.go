@@ -35,11 +35,13 @@ type hostVethInfo struct {
 // refreshing periodically so dynamically created Docker bridges/veths are discovered
 // without misattributing container-local interface indexes to host bridges.
 type ifaceResolver struct {
+	refreshMu   sync.Mutex
 	mu          sync.RWMutex
 	hostNames   map[uint32]string
 	vethByPeer  map[uint32]hostVethInfo
 	vethLookup  func(netNSInode uint64, containerIfIndex uint32) (containermeta.HostVethInfo, bool)
 	lastRefresh time.Time
+	lastAttempt time.Time
 	sysClassNet string
 	refreshMin  time.Duration
 }
@@ -59,6 +61,14 @@ func newIfaceResolver(containers *containermeta.Resolver) *ifaceResolver {
 }
 
 func (r *ifaceResolver) refresh() {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+
+	now := time.Now()
+	r.mu.Lock()
+	r.lastAttempt = now
+	r.mu.Unlock()
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return
@@ -99,12 +109,17 @@ func (r *ifaceResolver) refresh() {
 	r.hostNames = hostNames
 	r.vethByPeer = vethByPeer
 	r.lastRefresh = time.Now()
+	r.lastAttempt = r.lastRefresh
 	r.mu.Unlock()
 }
 
 func (r *ifaceResolver) maybeRefresh() {
 	r.mu.RLock()
-	stale := time.Since(r.lastRefresh) >= r.refreshMin
+	last := r.lastAttempt
+	if last.IsZero() {
+		last = r.lastRefresh
+	}
+	stale := time.Since(last) >= r.refreshMin
 	r.mu.RUnlock()
 	if stale {
 		r.refresh()
@@ -170,8 +185,63 @@ func readUint32File(path string) (uint32, error) {
 	return uint32(v), nil
 }
 
+const defaultIdleDeletePolls = 15
+
+// mapDrainer reads monotonic per-CPU counters from BPF_MAP_TYPE_LRU_PERCPU_HASH maps
+// and computes exact userspace deltas without deleting active keys every second.
+// Deleting only idle keys (after idleDeleteAfter zero-delta polls) eliminates the
+// non-atomic GetValue + DeleteKey packet-loss window on active traffic.
 type mapDrainer struct {
 	useFallbackDelete bool
+	idleDeleteAfter   int
+	lastSeen          map[tracker.ConnectionKey]tracker.ConnectionStats
+	idlePolls         map[tracker.ConnectionKey]int
+}
+
+func (d *mapDrainer) ensureInit() {
+	if d.lastSeen == nil {
+		d.lastSeen = make(map[tracker.ConnectionKey]tracker.ConnectionStats)
+	}
+	if d.idlePolls == nil {
+		d.idlePolls = make(map[tracker.ConnectionKey]int)
+	}
+	if d.idleDeleteAfter <= 0 {
+		d.idleDeleteAfter = defaultIdleDeletePolls
+	}
+}
+
+// computeDelta computes the traffic delta from monotonic per-CPU totals, handling
+// kernel LRU eviction + re-insertion seamlessly when curr drops below prev.
+func (d *mapDrainer) computeDelta(rawKey tracker.ConnectionKey, curr tracker.ConnectionStats) tracker.ConnectionStats {
+	d.ensureInit()
+	prev, ok := d.lastSeen[rawKey]
+	d.lastSeen[rawKey] = curr
+	if ok && curr.Packets >= prev.Packets && curr.Bytes >= prev.Bytes {
+		return tracker.ConnectionStats{
+			Packets: curr.Packets - prev.Packets,
+			Bytes:   curr.Bytes - prev.Bytes,
+		}
+	}
+	return curr
+}
+
+func (d *mapDrainer) deleteIdleKey(m *bpf.BPFMap, kPtr unsafe.Pointer) ([]byte, error) {
+	if !d.useFallbackDelete {
+		valBytes, err := m.GetValueAndDeleteKey(kPtr)
+		if err != nil && isLookupAndDeleteUnsupported(err) {
+			d.useFallbackDelete = true
+			valBytes, err = m.GetValue(kPtr)
+			if err == nil {
+				_ = m.DeleteKey(kPtr)
+			}
+		}
+		return valBytes, err
+	}
+	valBytes, err := m.GetValue(kPtr)
+	if err == nil {
+		_ = m.DeleteKey(kPtr)
+	}
+	return valBytes, err
 }
 
 func (d *mapDrainer) drain(
@@ -184,6 +254,7 @@ func (d *mapDrainer) drain(
 	if m == nil {
 		return
 	}
+	d.ensureInit()
 
 	// Pass 1: collect keys without mutating the map (deleting mid-iteration resets bpf_map_get_next_key).
 	it := m.Iterator()
@@ -198,30 +269,22 @@ func (d *mapDrainer) drain(
 		l.Warn("BPF map iteration error", zap.Int("ipVersion", connType), zap.Error(err))
 	}
 
-	// Pass 2: lookup-and-delete each key, aggregate per-CPU stats, and store non-blockingly.
+	seen := make(map[tracker.ConnectionKey]struct{}, len(keys))
+
+	// Pass 2: read monotonic per-CPU stats, compute userspace deltas, and delete only idle keys.
 	for _, k := range keys {
 		if len(k) == 0 {
 			continue
 		}
-		kPtr := unsafe.Pointer(&k[0])
-
-		var valBytes []byte
-		var err error
-		if !d.useFallbackDelete {
-			valBytes, err = m.GetValueAndDeleteKey(kPtr)
-			if err != nil && isLookupAndDeleteUnsupported(err) {
-				d.useFallbackDelete = true
-				valBytes, err = m.GetValue(kPtr)
-				if err == nil {
-					_ = m.DeleteKey(kPtr)
-				}
-			}
-		} else {
-			valBytes, err = m.GetValue(kPtr)
-			if err == nil {
-				_ = m.DeleteKey(kPtr)
-			}
+		normalizedKey, err := network.NormalizeKernelKey(k, connType)
+		if err != nil {
+			l.Error("Failed to normalize BPF key", zap.Int("ipVersion", connType), zap.Error(err))
+			continue
 		}
+		seen[normalizedKey] = struct{}{}
+
+		kPtr := unsafe.Pointer(&k[0])
+		valBytes, err := m.GetValue(kPtr)
 		if err != nil {
 			if !errors.Is(err, syscall.ENOENT) {
 				l.Debug("Failed to read BPF map entry", zap.Int("ipVersion", connType), zap.Error(err))
@@ -229,21 +292,35 @@ func (d *mapDrainer) drain(
 			continue
 		}
 
-		stats, err := tracker.ParseConnectionStats(valBytes)
+		currStats, err := tracker.ParseConnectionStats(valBytes)
 		if err != nil {
 			l.Error("Failed to parse connection stats", zap.Int("ipVersion", connType), zap.Error(err))
 			continue
 		}
-		if stats.Packets == 0 && stats.Bytes == 0 {
-			continue
+
+		delta := d.computeDelta(normalizedKey, currStats)
+		if delta.Packets == 0 && delta.Bytes == 0 {
+			d.idlePolls[normalizedKey]++
+			if d.idlePolls[normalizedKey] >= d.idleDeleteAfter {
+				// Reclaim idle kernel LRU slot; capture any last-moment delta before removing.
+				if finalBytes, delErr := d.deleteIdleKey(m, kPtr); delErr == nil {
+					if finalStats, parseErr := tracker.ParseConnectionStats(finalBytes); parseErr == nil {
+						delta = d.computeDelta(normalizedKey, finalStats)
+					}
+				}
+				delete(d.lastSeen, normalizedKey)
+				delete(d.idlePolls, normalizedKey)
+				delete(seen, normalizedKey)
+			}
+			if delta.Packets == 0 && delta.Bytes == 0 {
+				continue
+			}
+		} else {
+			d.idlePolls[normalizedKey] = 0
 		}
 
-		normalizedKey, err := network.NormalizeKernelKey(k, connType)
-		if err != nil {
-			l.Error("Failed to normalize BPF key", zap.Int("ipVersion", connType), zap.Error(err))
-			continue
-		}
-
+		// Keep normalizedKey immutable (raw kernel cgroup_id + raw ifindex) so a flow never
+		// splits across two tracker entries when Docker container metadata resolves asynchronously.
 		switch connType {
 		case network.IPV4:
 			kData, err := network.ParseIPv4Key(k)
@@ -253,12 +330,9 @@ func (d *mapDrainer) drain(
 			}
 			containerInfo := ct.ResolveContainer(kData.CgroupID)
 			resolvedIdx, resolvedName := ifaces.Resolve(kData.IfIndex, containerInfo)
-			if resolvedIdx != kData.IfIndex {
-				_ = network.SetIfIndexInKey(&normalizedKey, network.IPV4, resolvedIdx)
-			}
 
 			ct.Store(normalizedKey, tracker.Connection{
-				ConnectionStats: stats,
+				ConnectionStats: delta,
 				Saddr:           network.IntToIPv4(kData.Saddr).String(),
 				Daddr:           network.IntToIPv4(kData.Daddr).String(),
 				IfIndex:         resolvedIdx,
@@ -278,12 +352,9 @@ func (d *mapDrainer) drain(
 			}
 			containerInfo := ct.ResolveContainer(kData.CgroupID)
 			resolvedIdx, resolvedName := ifaces.Resolve(kData.IfIndex, containerInfo)
-			if resolvedIdx != kData.IfIndex {
-				_ = network.SetIfIndexInKey(&normalizedKey, network.IPV6, resolvedIdx)
-			}
 
 			ct.Store(normalizedKey, tracker.Connection{
-				ConnectionStats: stats,
+				ConnectionStats: delta,
 				Saddr:           net.IP(kData.Saddr.Addr[:]).String(),
 				Daddr:           net.IP(kData.Daddr.Addr[:]).String(),
 				IfIndex:         resolvedIdx,
@@ -294,6 +365,14 @@ func (d *mapDrainer) drain(
 				Container:       containerInfo,
 				Type:            network.IPV6,
 			})
+		}
+	}
+
+	// Prune baseline entries for keys evicted by the kernel LRU so memory stays bounded.
+	for k := range d.lastSeen {
+		if _, ok := seen[k]; !ok {
+			delete(d.lastSeen, k)
+			delete(d.idlePolls, k)
 		}
 	}
 }
@@ -469,6 +548,12 @@ func run() int {
 	defer cancelRun()
 
 	ifaces := newIfaceResolver(ct.ContainerResolver())
+	if cr := ct.ContainerResolver(); cr != nil {
+		cr.SetOnRefresh(func() {
+			ifaces.refresh()
+			ct.BackfillContainers(ifaces.Resolve)
+		})
+	}
 	server := &output.Server{
 		Addr:           listenAddr,
 		Port:           listenPort,
