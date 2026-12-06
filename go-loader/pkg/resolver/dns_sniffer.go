@@ -2,43 +2,100 @@ package resolver
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/svcb"
 	bpf "github.com/aquasecurity/libbpfgo"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 const (
-	maxBPFHostnameLen = 64 // Keep short hostnames to reduce memory use
-	SO_ATTACH_BPF     = 50 // From linux/socket.h
-	dnsCacheTTL       = 1 * time.Hour
+	// RFC 1035 maximum FQDN length is 253 characters.
+	maxDNSHostnameLen  = 253
+	dnsPort            = 53
+	mdnsPort           = 5353
+	arphrdNone         = 65534
+	arphrdVoid         = 65535
+	maxConsecutiveErrs = 20
+	recvBufferSize     = 65536
+
+	// Binary layout constants matching struct dns_event in probe/cgroup_tracker.bpf.c.
+	DNSEventHeaderSize = 16
+	DNSEventFlagTCP    = 1
+	DNSEventFlagMDNS   = 2
 )
 
-type dnsCacheEntry struct {
-	hostname  string
-	timestamp time.Time
+// DNSRecord represents a single IP -> hostname mapping extracted from a DNS or mDNS message.
+type DNSRecord struct {
+	IP       net.IP
+	Hostname string
+	FromPTR  bool
 }
 
-// DNSSniffer loads and manages the DNS sniffer BPF program
+// ParseDNSEvent decodes a raw ring buffer sample emitted by probe/cgroup_tracker.bpf.c.
+func ParseDNSEvent(raw []byte) (cgroupID uint64, payload []byte, isTCP bool, ok bool) {
+	if len(raw) < DNSEventHeaderSize {
+		return 0, nil, false, false
+	}
+
+	cgroupID = binary.NativeEndian.Uint64(raw[0:8])
+	payloadLen := binary.NativeEndian.Uint32(raw[8:12])
+	flags := binary.NativeEndian.Uint16(raw[14:16])
+
+	avail := uint32(len(raw) - DNSEventHeaderSize)
+	if payloadLen == 0 || payloadLen > avail {
+		return 0, nil, false, false
+	}
+
+	payload = raw[DNSEventHeaderSize : DNSEventHeaderSize+payloadLen]
+	isTCP = flags&DNSEventFlagTCP != 0
+	return cgroupID, payload, isTCP, true
+}
+
+// unwrapTCPDNS strips the 2-byte big-endian RFC 1035 TCP DNS length prefix from a single segment.
+func unwrapTCPDNS(payload []byte) ([]byte, bool) {
+	if len(payload) < 14 {
+		return nil, false
+	}
+	msgLen := int(binary.BigEndian.Uint16(payload[0:2]))
+	if msgLen < 12 || 2+msgLen > len(payload) {
+		return nil, false
+	}
+	return payload[2 : 2+msgLen], true
+}
+
+// DNSSniffer loads and manages the passive DNS BPF socket filter.
 type DNSSniffer struct {
-	module   *bpf.Module
-	prog     *bpf.BPFProg
 	resolver *Resolver
 	logger   *zap.Logger
 	iface    string
-	sockFd   int
-	cache    sync.Map
+
+	mu      sync.Mutex
+	module  *bpf.Module
+	prog    *bpf.BPFProg
+	sockFd  int
+	stopped bool
+
+	done chan struct{}
 }
 
-// NewDNSSniffer creates a new DNS sniffer
+// NewDNSSniffer creates a new DNS sniffer. If iface is empty, it listens on all interfaces (ifindex=0).
 func NewDNSSniffer(resolver *Resolver, iface string, logger *zap.Logger) *DNSSniffer {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	return &DNSSniffer{
 		resolver: resolver,
 		logger:   logger,
@@ -47,266 +104,453 @@ func NewDNSSniffer(resolver *Resolver, iface string, logger *zap.Logger) *DNSSni
 	}
 }
 
-// Start loads the BPF program and attaches it to a socket
+// Start loads the BPF filter program, attaches it to an AF_PACKET raw socket before binding,
+// and starts a background goroutine to parse DNS responses into the Resolver's passive cache.
 func (s *DNSSniffer) Start(ctx context.Context, bpfPath string) error {
-	// Load BPF module
 	module, err := bpf.NewModuleFromFile(bpfPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("open dns bpf module: %w", err)
 	}
-	s.module = module
-
 	if err := module.BPFLoadObject(); err != nil {
 		module.Close()
-		return err
+		return fmt.Errorf("load dns bpf module: %w", err)
 	}
 
-	// Get the program
 	prog, err := module.GetProgram("dns_filter")
 	if err != nil {
 		module.Close()
-		return err
+		return fmt.Errorf("get dns_filter program: %w", err)
 	}
-	s.prog = prog
 
-	// Create raw socket and attach BPF program
-	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, int(htons(syscall.ETH_P_ALL)))
+	// Open with protocol 0 first so no packets are queued before the BPF filter is attached.
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, 0)
 	if err != nil {
 		module.Close()
-		return err
+		return fmt.Errorf("create AF_PACKET socket: %w", err)
 	}
-	s.sockFd = fd
 
-	// Get interface index
-	iface, err := net.InterfaceByName(s.iface)
-	if err != nil {
-		syscall.Close(fd)
+	// Attach BPF filter BEFORE binding to ETH_P_ALL to prevent queuing unfiltered packets.
+	progFd := prog.FileDescriptor()
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, unix.SO_ATTACH_BPF, progFd); err != nil {
+		_ = syscall.Close(fd)
 		module.Close()
-		return err
+		return fmt.Errorf("attach dns bpf filter: %w", err)
 	}
 
-	// Bind to interface
+	// Configure read timeout once so run() wakes periodically to check ctx.Done().
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Sec: 1}); err != nil {
+		_ = syscall.Close(fd)
+		module.Close()
+		return fmt.Errorf("set socket read timeout: %w", err)
+	}
+
+	ifindex := 0
+	if s.iface != "" {
+		iface, err := net.InterfaceByName(s.iface)
+		if err != nil {
+			_ = syscall.Close(fd)
+			module.Close()
+			return fmt.Errorf("lookup interface %s: %w", s.iface, err)
+		}
+		ifindex = iface.Index
+	}
+
 	addr := syscall.SockaddrLinklayer{
 		Protocol: htons(syscall.ETH_P_ALL),
-		Ifindex:  iface.Index,
+		Ifindex:  ifindex,
 	}
 	if err := syscall.Bind(fd, &addr); err != nil {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		module.Close()
-		return err
+		return fmt.Errorf("bind dns sniffer socket (ifindex=%d): %w", ifindex, err)
 	}
 
-	// Attach BPF program to socket
-	progFd := prog.FileDescriptor()
-	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, SO_ATTACH_BPF, progFd); err != nil {
-		syscall.Close(fd)
-		module.Close()
-		return err
-	}
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.module = module
+	s.prog = prog
+	s.sockFd = fd
+	s.stopped = false
+	s.done = done
+	s.mu.Unlock()
 
+	target := s.iface
+	if target == "" {
+		target = "all"
+	}
 	s.logger.Info("DNS sniffer BPF program loaded and attached",
-		zap.String("interface", s.iface),
+		zap.String("interface", target),
 		zap.String("bpf_path", bpfPath))
 
-	// Start background goroutine to consume packets (triggers BPF execution)
-	go s.run(ctx)
-
+	go s.run(ctx, fd, done)
 	return nil
 }
 
-// run consumes packets from the socket to trigger BPF program execution
-func (s *DNSSniffer) run(ctx context.Context) {
-	buf := make([]byte, 65536)
+func (s *DNSSniffer) run(ctx context.Context, fd int, done chan struct{}) {
+	defer close(done)
+	defer s.closeResources()
+
+	buf := make([]byte, recvBufferSize)
+	consecutiveErrs := 0
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil || s.isStopped() {
 			s.logger.Info("DNS sniffer stopping")
-			s.Stop()
 			return
-		default:
 		}
 
-		// Set read timeout
-		syscall.SetsockoptTimeval(s.sockFd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO,
-			&syscall.Timeval{Sec: 1})
-
-		// Read packet (BPF program filters UDP/53 for us)
-		n, _, err := syscall.Recvfrom(s.sockFd, buf, 0)
+		n, from, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
-			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
+				consecutiveErrs = 0
 				continue
 			}
-			// Ignore other errors, keep running
+			if ctx.Err() != nil || s.isStopped() {
+				return
+			}
+			// Exit cleanly on fatal socket/interface errors instead of busy-spinning at 100% CPU.
+			if errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENODEV) ||
+				errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.ENETDOWN) {
+				s.logger.Warn("DNS sniffer socket closed or interface down; stopping", zap.Error(err))
+				return
+			}
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutiveErrs {
+				s.logger.Warn("DNS sniffer encountered repeated errors; stopping", zap.Error(err))
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
 			continue
 		}
 
+		consecutiveErrs = 0
 		if n > 0 {
-			s.processPacket(buf[:n])
+			var hatype uint16
+			if sll, ok := from.(*syscall.SockaddrLinklayer); ok {
+				hatype = sll.Hatype
+			}
+			s.processPacket(buf[:n], hatype)
 		}
 	}
 }
 
-// LookupV4 looks up a hostname for an IPv4 address from the BPF cache
-func (s *DNSSniffer) LookupV4(ip net.IP) (string, bool) {
-	v4 := ip.To4()
-	if v4 == nil {
-		return "", false
-	}
-
-	return s.lookupCache(v4.String())
+func (s *DNSSniffer) isStopped() bool {
+	s.mu.Lock()
+	stopped := s.stopped
+	s.mu.Unlock()
+	return stopped
 }
 
-// LookupV6 looks up a hostname for an IPv6 address from the BPF cache
-func (s *DNSSniffer) LookupV6(ip net.IP) (string, bool) {
-	v6 := ip.To16()
-	if v6 == nil {
-		return "", false
-	}
+func (s *DNSSniffer) closeResources() {
+	s.mu.Lock()
+	fd := s.sockFd
+	mod := s.module
+	s.sockFd = -1
+	s.module = nil
+	s.prog = nil
+	s.stopped = true
+	s.mu.Unlock()
 
-	return s.lookupCache(v6.String())
+	if fd >= 0 {
+		_ = syscall.Close(fd)
+	}
+	if mod != nil {
+		mod.Close()
+	}
 }
 
-// Lookup looks up a hostname for any IP address
-func (s *DNSSniffer) Lookup(ipStr string) (string, bool) {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return "", false
-	}
-
-	if v4 := ip.To4(); v4 != nil {
-		return s.LookupV4(ip)
-	}
-	return s.LookupV6(ip)
-}
-
-// Stop closes the sniffer
+// Stop closes the sniffer socket and BPF module and waits for the reader goroutine to exit.
 func (s *DNSSniffer) Stop() {
-	if s.sockFd >= 0 {
-		syscall.Close(s.sockFd)
-		s.sockFd = -1
-	}
-	if s.module != nil {
-		s.module.Close()
-		s.module = nil
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+
+	s.closeResources()
+
+	if done != nil {
+		<-done
 	}
 }
 
-func (s *DNSSniffer) lookupCache(key string) (string, bool) {
-	if entryRaw, ok := s.cache.Load(key); ok {
-		entry := entryRaw.(dnsCacheEntry)
-		if time.Since(entry.timestamp) <= dnsCacheTTL && entry.hostname != "" {
-			s.logger.Debug("DNS cache hit", zap.String("ip", key), zap.String("hostname", entry.hostname))
-			return entry.hostname, true
-		}
-		s.cache.Delete(key)
-	}
-	return "", false
-}
-
-func (s *DNSSniffer) storeCache(ip net.IP, hostname string) {
-	if ip == nil || hostname == "" {
+func (s *DNSSniffer) processPacket(packet []byte, hatype uint16) {
+	dnsPayload := parseUDPDNSPayload(packet, hatype)
+	if len(dnsPayload) == 0 {
 		return
 	}
-
-	if len(hostname) > maxBPFHostnameLen-1 {
-		hostname = hostname[:maxBPFHostnameLen-1]
-	}
-
-	s.cache.Store(ip.String(), dnsCacheEntry{
-		hostname:  hostname,
-		timestamp: time.Now(),
-	})
+	s.resolver.IngestDNSPayload(0, dnsPayload, false)
 }
 
-func (s *DNSSniffer) processPacket(packet []byte) {
-	dnsPayload := parseUDPDNSPayload(packet)
-	if dnsPayload == nil {
-		return
-	}
-
-	hostname, answers := parseDNSResponse(dnsPayload)
-	if hostname == "" || len(answers) == 0 {
-		return
-	}
-
-	for _, ip := range answers {
-		s.storeCache(ip, hostname)
-	}
-}
-
-func parseUDPDNSPayload(packet []byte) []byte {
+func parseUDPDNSPayload(packet []byte, hatype uint16) []byte {
 	if len(packet) == 0 {
 		return nil
 	}
 
-	pkt := gopacket.NewPacket(packet, layers.LayerTypeEthernet, gopacket.DecodeOptions{
+	opts := gopacket.DecodeOptions{
 		Lazy:   true,
 		NoCopy: true,
-	})
-	if pkt.ErrorLayer() != nil {
-		return nil
 	}
 
+	// L3-only devices (e.g. WireGuard, TUN) have no Ethernet header.
+	if hatype == arphrdNone || hatype == arphrdVoid {
+		return decodeL3UDPDNS(packet, opts)
+	}
+
+	if payload := decodePacketUDPDNS(packet, layers.LayerTypeEthernet, opts); payload != nil {
+		return payload
+	}
+
+	// Fallback to raw L3 for tunnel/raw-IP interfaces regardless of ARPHRD type.
+	return decodeL3UDPDNS(packet, opts)
+}
+
+func decodeL3UDPDNS(packet []byte, opts gopacket.DecodeOptions) []byte {
+	version := packet[0] >> 4
+	switch version {
+	case 4:
+		return decodePacketUDPDNS(packet, layers.LayerTypeIPv4, opts)
+	case 6:
+		return decodePacketUDPDNS(packet, layers.LayerTypeIPv6, opts)
+	default:
+		return nil
+	}
+}
+
+func decodePacketUDPDNS(packet []byte, firstLayer gopacket.LayerType, opts gopacket.DecodeOptions) []byte {
+	pkt := gopacket.NewPacket(packet, firstLayer, opts)
 	udpLayer := pkt.Layer(layers.LayerTypeUDP)
 	if udpLayer == nil {
 		return nil
 	}
-
-	udp := udpLayer.(*layers.UDP)
-	if udp.SrcPort != 53 {
+	udp, ok := udpLayer.(*layers.UDP)
+	if !ok || (udp.SrcPort != dnsPort && udp.SrcPort != mdnsPort) {
 		return nil
 	}
-
 	return udp.Payload
 }
 
-func parseDNSResponse(msg []byte) (string, []net.IP) {
+// ParseDNSRecords extracts IP -> hostname mappings from DNS and mDNS responses,
+// covering A, AAAA, HTTPS/SVCB IP hints, and PTR records across Answer and Extra sections.
+func ParseDNSRecords(msg []byte) []DNSRecord {
 	var parsed dns.Msg
 	parsed.Data = msg
 	if err := parsed.Unpack(); err != nil {
-		return "", nil
+		return nil
 	}
 
 	if !parsed.Response || parsed.Rcode != dns.RcodeSuccess {
-		return "", nil
+		return nil
 	}
 
-	if len(parsed.Question) == 0 || len(parsed.Answer) == 0 {
-		return "", nil
+	if len(parsed.Answer) == 0 && len(parsed.Extra) == 0 {
+		return nil
 	}
 
-	qname := strings.TrimSuffix(parsed.Question[0].Header().Name, ".")
-	if qname == "" {
-		return "", nil
-	}
-
-	answers := make([]net.IP, 0, 2)
-	for _, rr := range parsed.Answer {
-		switch v := rr.(type) {
-		case *dns.A:
-			addr := v.A.Addr
-			if addr.Is4() {
-				ip4 := addr.As4()
-				answers = append(answers, net.IP(ip4[:]))
-			}
-		case *dns.AAAA:
-			addr := v.AAAA.Addr
-			if addr.Is6() {
-				ip6 := addr.As16()
-				answers = append(answers, net.IP(ip6[:]))
-			}
+	var qname string
+	if len(parsed.Question) > 0 {
+		candidate := normalizeHostname(parsed.Question[0].Header().Name)
+		if !isServiceOrReverseName(candidate) {
+			qname = candidate
 		}
 	}
 
-	if len(answers) == 0 {
-		return "", nil
+	records := make([]DNSRecord, 0, len(parsed.Answer)+len(parsed.Extra))
+	for _, rr := range parsed.Answer {
+		extractRecordsFromRR(rr, qname, &records)
+	}
+	for _, rr := range parsed.Extra {
+		// Extra/Additional records (e.g. SRV/mDNS glue) belong to their own RR owner name.
+		extractRecordsFromRR(rr, "", &records)
 	}
 
-	return qname, answers
+	if len(records) == 0 {
+		return nil
+	}
+	return records
 }
 
-// htons converts a uint16 from host to network byte order
-func htons(i uint16) uint16 {
-	return (i<<8)&0xff00 | i>>8
+func extractRecordsFromRR(rr dns.RR, preferredName string, out *[]DNSRecord) {
+	switch v := rr.(type) {
+	case *dns.A:
+		addr := v.A.Addr
+		if !addr.Is4() {
+			return
+		}
+		name := preferredName
+		if name == "" {
+			name = normalizeHostname(v.Hdr.Name)
+		}
+		if name == "" || isServiceOrReverseName(name) {
+			return
+		}
+		ip4 := addr.As4()
+		ipCopy := make(net.IP, 4)
+		copy(ipCopy, ip4[:])
+		*out = append(*out, DNSRecord{IP: ipCopy, Hostname: name})
+
+	case *dns.AAAA:
+		addr := v.AAAA.Addr
+		if !addr.Is6() {
+			return
+		}
+		name := preferredName
+		if name == "" {
+			name = normalizeHostname(v.Hdr.Name)
+		}
+		if name == "" || isServiceOrReverseName(name) {
+			return
+		}
+		ip6 := addr.As16()
+		ipCopy := make(net.IP, 16)
+		copy(ipCopy, ip6[:])
+		*out = append(*out, DNSRecord{IP: ipCopy, Hostname: name})
+
+	case *dns.HTTPS:
+		extractSVCBHints(v.Hdr.Name, v.Value, preferredName, out)
+
+	case *dns.SVCB:
+		extractSVCBHints(v.Hdr.Name, v.Value, preferredName, out)
+
+	case *dns.PTR:
+		ip := parseReverseDNSName(v.Hdr.Name)
+		if ip == nil {
+			return
+		}
+		target := normalizeHostname(v.Ptr)
+		if target == "" || isServiceOrReverseName(target) {
+			return
+		}
+		*out = append(*out, DNSRecord{IP: ip, Hostname: target, FromPTR: true})
+	}
+}
+
+func extractSVCBHints(rrName string, pairs []svcb.Pair, preferredName string, out *[]DNSRecord) {
+	name := preferredName
+	if name == "" {
+		name = normalizeHostname(rrName)
+	}
+	if name == "" || isServiceOrReverseName(name) {
+		return
+	}
+	for _, pair := range pairs {
+		switch hint := pair.(type) {
+		case *svcb.IPV4HINT:
+			for _, addr := range hint.Hint {
+				if addr.Is4() {
+					ip4 := addr.As4()
+					ipCopy := make(net.IP, 4)
+					copy(ipCopy, ip4[:])
+					*out = append(*out, DNSRecord{IP: ipCopy, Hostname: name})
+				}
+			}
+		case *svcb.IPV6HINT:
+			for _, addr := range hint.Hint {
+				if addr.Is6() {
+					ip6 := addr.As16()
+					ipCopy := make(net.IP, 16)
+					copy(ipCopy, ip6[:])
+					*out = append(*out, DNSRecord{IP: ipCopy, Hostname: name})
+				}
+			}
+		}
+	}
+}
+
+func parseDNSResponse(msg []byte) (string, []net.IP) {
+	records := ParseDNSRecords(msg)
+	if len(records) == 0 {
+		return "", nil
+	}
+	host := records[0].Hostname
+	ips := make([]net.IP, 0, len(records))
+	for _, rec := range records {
+		if rec.Hostname == host {
+			ips = append(ips, rec.IP)
+		}
+	}
+	return host, ips
+}
+
+// parseReverseDNSName converts an in-addr.arpa or ip6.arpa owner name back into a net.IP.
+func parseReverseDNSName(name string) net.IP {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if strings.HasSuffix(lower, ".in-addr.arpa") {
+		prefix := strings.TrimSuffix(lower, ".in-addr.arpa")
+		parts := strings.Split(prefix, ".")
+		if len(parts) != 4 {
+			return nil
+		}
+		var b [4]byte
+		for i := 0; i < 4; i++ {
+			v, err := strconv.Atoi(parts[3-i])
+			if err != nil || v < 0 || v > 255 {
+				return nil
+			}
+			b[i] = byte(v)
+		}
+		return net.IPv4(b[0], b[1], b[2], b[3]).To4()
+	}
+
+	if strings.HasSuffix(lower, ".ip6.arpa") {
+		prefix := strings.TrimSuffix(lower, ".ip6.arpa")
+		parts := strings.Split(prefix, ".")
+		if len(parts) != 32 {
+			return nil
+		}
+		ip := make(net.IP, 16)
+		for i := 0; i < 16; i++ {
+			hiStr := parts[31-(2*i)]
+			loStr := parts[30-(2*i)]
+			if len(hiStr) != 1 || len(loStr) != 1 {
+				return nil
+			}
+			hi, err1 := strconv.ParseUint(hiStr, 16, 8)
+			lo, err2 := strconv.ParseUint(loStr, 16, 8)
+			if err1 != nil || err2 != nil {
+				return nil
+			}
+			ip[i] = byte((hi << 4) | lo)
+		}
+		return ip
+	}
+
+	return nil
+}
+
+func normalizeHostname(raw string) string {
+	h := strings.TrimSpace(raw)
+	h = strings.TrimSuffix(h, ".")
+	if len(h) > maxDNSHostnameLen {
+		h = h[:maxDNSHostnameLen]
+	}
+	return h
+}
+
+func isServiceOrReverseName(name string) bool {
+	if name == "" {
+		return true
+	}
+	if strings.HasPrefix(name, "_") {
+		return true
+	}
+	// Reject IP literals echoed back by local/Docker DNS resolvers (e.g. "172.20.0.5").
+	if net.ParseIP(name) != nil {
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".in-addr.arpa") ||
+		strings.HasSuffix(lower, ".ip6.arpa") ||
+		lower == "in-addr.arpa" ||
+		lower == "ip6.arpa"
+}
+
+// htons converts a uint16 from host byte order to network (big-endian) byte order
+// in a platform-endianness-independent way.
+func htons(v uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return binary.NativeEndian.Uint16(b[:])
 }

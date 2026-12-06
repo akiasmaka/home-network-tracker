@@ -1,26 +1,27 @@
-BASEDIR = $(abspath ../)
+OUTPUT ?= ../build
+LIBBPF_OBJ := $(abspath $(OUTPUT)/libbpf/libbpf.a)
 
-OUTPUT = ../build
+CC ?= clang
+GOARCH ?= $(shell go env GOARCH)
 
-LIBBPF_OBJ = $(abspath $(OUTPUT)/libbpf/libbpf.a)
-LIBBPF_SRC = $(abspath ../libbpf-bootstrap/libbpf/src)
+CGO_CFLAGS := -I$(abspath $(OUTPUT)) -I$(abspath $(OUTPUT)/libbpf)
+CGO_LDFLAGS := $(LIBBPF_OBJ) -lelf -lz -ldw -lzstd
+GO_LDFLAGS := -s -w
 
-CC = clang
-CGO_CFLAGS = "-I$(abspath $(OUTPUT)) -I$(abspath ../build/libbpf)"
-CGO_LDFLAGS = "-lelf -lz -ldw -lzstd $(LIBBPF_OBJ)"
-CGO_EXTLDFLAGS = '-w -extldflags "-static"'
+.PHONY: all go-loader clean
 
 all: go-loader
 
-## tracker
-.PHONY: go-loader
-go-loader: $(OUTPUT)/kprobe.bpf.o
-	CC=$(CLANG) \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
+go-loader: $(OUTPUT)/cgroup_tracker.bpf.o $(OUTPUT)/dns_sniffer.bpf.o $(LIBBPF_OBJ)
+	CGO_ENABLED=1 \
+	CC="$(CC)" \
+	CGO_CFLAGS="$(CGO_CFLAGS)" \
+	CGO_LDFLAGS="$(CGO_LDFLAGS)" \
 	GOOS=linux \
-	GOARCH=amd64 \
+	GOARCH="$(GOARCH)" \
 	go build \
-	-tags netgo \
-	-ldflags $(CGO_EXTLDFLAGS) \
-	-o go-loader ./cmd/main.go
+		-ldflags "$(GO_LDFLAGS)" \
+		-o go-loader ./cmd/main.go
+
+clean:
+	rm -f go-loader

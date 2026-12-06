@@ -1,6 +1,6 @@
 .vscode/
 
-#cmake artifacts
+# cmake artifacts
 build/CMakeFiles
 build/.cmake
 build/CMakeCache.txt
@@ -8,22 +8,28 @@ build/cmake_install.cmake
 build/Makefile
 build/compile_commands.json
 build/*.bpf.o
+build/*.skel.h
 
-#third party build outputs
+# third party build outputs
 build/libbpf
 build/bpftool
 
-#project build outputs
-build/kprobe*
-build/xdp*
+# project build outputs
+build/cgroup_tracker*
+build/dns_sniffer*
 
-#go cache
+# go cache & binary
 build/go-cache
-
+build/go-mod-cache
 go-loader/go-loader
 go-loader/vendor
 
+# web artifacts
+web/dist/
+web/node_modules/
+
+# local runtime data & profiling
 data.json
 .pnpm-store/
 history/history.*
-*.heapsnahsot
+*.heapsnapshot

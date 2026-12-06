@@ -1,14 +1,40 @@
-# min default cmake on ubuntu:20.04 docker
 cmake_minimum_required(VERSION 3.16.3)
 
-include(ExternalProject)
-project(probe)
+project(probe C)
 
-# Tell cmake where to find BpfObject module
-list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/../libbpf-bootstrap/tools/cmake)
-
-# Build vendored libbpf
 include(ExternalProject)
+
+find_program(BPF_CLANG_EXE NAMES clang REQUIRED)
+
+# Determine target architecture for BPF compilation
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
+  set(BPF_ARCH x86)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+  set(BPF_ARCH arm64)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64le")
+  set(BPF_ARCH powerpc)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "mips")
+  set(BPF_ARCH mips)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+  set(BPF_ARCH riscv)
+else()
+  set(BPF_ARCH ${CMAKE_SYSTEM_PROCESSOR})
+endif()
+
+# Discover clang system includes so <linux/*.h> resolves cleanly under -target bpf
+execute_process(
+  COMMAND bash -c "${BPF_CLANG_EXE} -v -E - < /dev/null 2>&1 |
+          sed -n '/<...> search starts here:/,/End of search list./{ s| \\(/.*\\)|-idirafter \\1|p }'"
+  OUTPUT_VARIABLE CLANG_SYSTEM_INCLUDES_OUTPUT
+  RESULT_VARIABLE CLANG_SYSTEM_INCLUDES_RESULT
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+)
+if(NOT CLANG_SYSTEM_INCLUDES_RESULT EQUAL 0)
+  message(FATAL_ERROR "Failed to determine clang system includes")
+endif()
+separate_arguments(CLANG_SYSTEM_INCLUDES UNIX_COMMAND ${CLANG_SYSTEM_INCLUDES_OUTPUT})
+
+# Build vendored static libbpf and install its headers into build/libbpf
 ExternalProject_Add(libbpf
   PREFIX libbpf
   SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libbpf-bootstrap/libbpf/src
@@ -26,39 +52,29 @@ ExternalProject_Add(libbpf
   STEP_TARGETS build
 )
 
-# Build vendored bpftool
-ExternalProject_Add(bpftool
-  PREFIX bpftool
-  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libbpf-bootstrap/bpftool/src
-  CONFIGURE_COMMAND ""
-  BUILD_COMMAND make bootstrap
-    OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/bpftool/
-  BUILD_IN_SOURCE TRUE
-  INSTALL_COMMAND ""
-  STEP_TARGETS build
-)
+set(LIBBPF_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR}/libbpf)
 
-set(BPFOBJECT_BPFTOOL_EXE ${CMAKE_CURRENT_BINARY_DIR}/bpftool/bootstrap/bpftool)
-set(BPFOBJECT_VMLINUX_H ${CMAKE_CURRENT_SOURCE_DIR}/vmlinux.h)
-set(LIBBPF_INCLUDE_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libbpf)
-set(LIBBPF_LIBRARIES ${CMAKE_CURRENT_BINARY_DIR}/libbpf/libbpf.a)
-find_package(BpfObject REQUIRED)
+function(add_bpf_object target_name source_file)
+  set(src_path ${CMAKE_CURRENT_SOURCE_DIR}/${source_file})
+  set(obj_path ${CMAKE_CURRENT_BINARY_DIR}/${target_name}.bpf.o)
 
-bpf_object(kprobe kprobe.bpf.c)
-add_dependencies(kprobe_skel libbpf-build bpftool-build)
+  add_custom_command(
+    OUTPUT ${obj_path}
+    COMMAND ${BPF_CLANG_EXE} -g -O2 -Wall -Wextra -Werror
+      -target bpf
+      -D__TARGET_ARCH_${BPF_ARCH}
+      ${CLANG_SYSTEM_INCLUDES}
+      -isystem ${LIBBPF_INCLUDE_DIR}
+      -c ${src_path}
+      -o ${obj_path}
+    COMMAND_EXPAND_LISTS
+    VERBATIM
+    DEPENDS ${src_path} libbpf-build
+    COMMENT "[clang] Building BPF object: ${target_name}.bpf.o"
+  )
 
-add_executable(kprobe kprobe.c)
-target_link_libraries(kprobe kprobe_skel)
+  add_custom_target(${target_name} ALL DEPENDS ${obj_path})
+endfunction()
 
-bpf_object(xdp xdp.bpf.c)
-add_dependencies(xdp_skel libbpf-build bpftool-build)
-
-add_executable(xdp xdp.c)
-target_link_libraries(xdp xdp_skel)
-
-bpf_object(dns_sniffer dns_sniffer.bpf.c)
-add_dependencies(dns_sniffer_skel libbpf-build bpftool-build)
-
-# Create a custom target to ensure dns_sniffer gets built
-add_custom_target(dns_sniffer ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dns_sniffer.bpf.o)
-add_dependencies(dns_sniffer dns_sniffer_skel)
+add_bpf_object(cgroup_tracker cgroup_tracker.bpf.c)
+add_bpf_object(dns_sniffer dns_sniffer.bpf.c)

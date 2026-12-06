@@ -3,6 +3,7 @@ export type ContainerInfo = {
   name: string
   image: string
   pid: number
+  cgroupPath?: string
 }
 
 export type Connection = {
@@ -21,16 +22,23 @@ export type Connection = {
   type: number
 }
 
+export type InterfaceContainer = {
+  id: string
+  name: string
+}
+
 export type InterfaceSummary = {
   connections: number
   bytesIn: number
   bytesOut: number
   packetsIn: number
   packetsOut: number
+  containers?: InterfaceContainer[]
 }
 
 export type Talker = {
   addr: string
+  host?: string
   bytes: number
 }
 
@@ -53,6 +61,7 @@ export type HistorySummary = {
   bytesOut: number
   packetsIn: number
   packetsOut: number
+  uniqueIps: number
   uniqueSrcIps: number
   uniqueDstIps: number
   perInterface: Record<string, InterfaceSummary>
@@ -61,9 +70,13 @@ export type HistorySummary = {
   perContainer: Record<string, ContainerSummary>
 }
 
-export type Snapshot = {
+export type HistoryPoint = {
   timestamp: number
-  summary: HistorySummary
+  bytesIn: number
+  bytesOut: number
+  bytesInPerSec: number
+  bytesOutPerSec: number
+  durationMs: number
 }
 
 export type ConnectionsResponse = {

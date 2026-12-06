@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 
 import type { Connection, ConnectionsResponse } from "@/types/connection"
 
-type ConnectionsFilters = {
+export type ConnectionsFilters = {
     interface: string
     direction: string
     proto: string
@@ -64,28 +64,28 @@ export const useConnections = (filters: ConnectionsFilters, enabled = true): Use
         let active = true
 
         const load = async () => {
-            try {
-                abortRef.current?.abort()
-                const controller = new AbortController()
-                abortRef.current = controller
-                setLoading(true)
+            abortRef.current?.abort()
+            const controller = new AbortController()
+            abortRef.current = controller
+            setLoading(true)
 
+            try {
                 const response = await fetch(`/api/connections?${queryString}`, { signal: controller.signal })
-                if (!active) return
+                if (!active || abortRef.current !== controller) return
 
                 if (!response.ok) {
                     return
                 }
 
                 const payload = (await response.json()) as ConnectionsResponse
-                if (active) {
+                if (active && abortRef.current === controller) {
                     setConnections(payload?.data ?? [])
                     setTotal(payload?.total ?? 0)
                 }
             } catch {
                 // Ignore aborted or failed requests.
             } finally {
-                if (active) {
+                if (active && abortRef.current === controller) {
                     setLoading(false)
                 }
             }
@@ -98,6 +98,7 @@ export const useConnections = (filters: ConnectionsFilters, enabled = true): Use
             active = false
             window.clearInterval(interval)
             abortRef.current?.abort()
+            abortRef.current = null
         }
     }, [queryString, enabled])
 

@@ -1,93 +1,1009 @@
-@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap");
 @import "tailwindcss";
 
 @plugin "tailwindcss-animate";
 
-@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant dark (&:where(.dark, .dark *, :root:has(> head > meta[name="color-scheme"][content="dark"]) *));
 
 @theme {
-  --color-background: hsl(var(--background));
-  --color-foreground: hsl(var(--foreground));
-  --color-card: hsl(var(--card));
-  --color-card-foreground: hsl(var(--card-foreground));
-  --color-popover: hsl(var(--popover));
-  --color-popover-foreground: hsl(var(--popover-foreground));
-  --color-primary: hsl(var(--primary));
-  --color-primary-foreground: hsl(var(--primary-foreground));
-  --color-secondary: hsl(var(--secondary));
-  --color-secondary-foreground: hsl(var(--secondary-foreground));
-  --color-muted: hsl(var(--muted));
-  --color-muted-foreground: hsl(var(--muted-foreground));
-  --color-accent: hsl(var(--accent));
-  --color-accent-foreground: hsl(var(--accent-foreground));
-  --color-destructive: hsl(var(--destructive));
-  --color-destructive-foreground: hsl(var(--destructive-foreground));
-  --color-border: hsl(var(--border));
-  --color-input: hsl(var(--input));
-  --color-ring: hsl(var(--ring));
+  --color-background: var(--surface-canvas);
+  --color-foreground: var(--ink-primary);
+  --color-card: var(--surface-card);
+  --color-card-foreground: var(--ink-primary);
+  --color-popover: var(--surface-elevated);
+  --color-popover-foreground: var(--ink-primary);
+  --color-primary: var(--accent-primary);
+  --color-primary-foreground: var(--accent-primary-ink);
+  --color-secondary: var(--surface-subtle);
+  --color-secondary-foreground: var(--ink-primary);
+  --color-muted: var(--surface-subtle);
+  --color-muted-foreground: var(--ink-muted);
+  --color-accent: var(--surface-hover);
+  --color-accent-foreground: var(--ink-primary);
+  --color-destructive: var(--status-danger);
+  --color-destructive-foreground: #ffffff;
+  --color-border: var(--border-subtle);
+  --color-input: var(--border-control);
+  --color-ring: var(--accent-ring);
 }
 
+/* ============================================================================
+   1. Color Scheme & Semantic Tokens (dark-mode, dark-mode-toggle, color)
+   ============================================================================ */
 :root {
-  font-family: "Space Grotesk", system-ui, sans-serif;
+  /* Light palette raw tokens (WCAG AA >= 4.5:1 text, >= 3:1 UI boundaries) */
+  --surface-canvas-light: #f8f9fb;
+  --surface-card-light: #ffffff;
+  --surface-elevated-light: #ffffff;
+  --surface-subtle-light: #f1f3f7;
+  --surface-hover-light: #e8ecf2;
+  --surface-glass-light: rgb(248 249 251 / 0.82);
+
+  --ink-primary-light: #0f172a;
+  --ink-secondary-light: #334155;
+  --ink-muted-light: #526074;
+
+  --border-subtle-light: #dfe5ee;
+  --border-control-light: #8a97aa;
+
+  --accent-primary-light: #0f172a;
+  --accent-primary-ink-light: #ffffff;
+  --accent-ring-light: #0284c7;
+  --accent-brand-light: #0369a1;
+
+  --status-live-light: #047857;
+  --status-live-bg-light: #ecfdf5;
+  --status-ingress-light: #0369a1;
+  --status-ingress-bg-light: #e0f2fe;
+  --status-egress-light: #7c3aed;
+  --status-egress-bg-light: #f3e8ff;
+  --status-danger-light: #b91c1c;
+
+  --chart-ingress-light: #0284c7;
+  --chart-egress-light: #7c3aed;
+  --chart-tcp-light: #0284c7;
+  --chart-udp-light: #d97706;
+  --chart-other-light: #059669;
+
+  --scrollbar-thumb-light: #64748b;
+  --scrollbar-track-light: #eef2f6;
+
+  /* Dark palette raw tokens */
+  --surface-canvas-dark: #0a0d12;
+  --surface-card-dark: #111620;
+  --surface-elevated-dark: #171d2a;
+  --surface-subtle-dark: #19202e;
+  --surface-hover-dark: #222c3f;
+  --surface-glass-dark: rgb(10 13 18 / 0.82);
+
+  --ink-primary-dark: #f1f5f9;
+  --ink-secondary-dark: #cbd5e1;
+  --ink-muted-dark: #94a3b8;
+
+  --border-subtle-dark: #242e40;
+  --border-control-dark: #5b6b84;
+
+  --accent-primary-dark: #f1f5f9;
+  --accent-primary-ink-dark: #0a0d12;
+  --accent-ring-dark: #38bdf8;
+  --accent-brand-dark: #38bdf8;
+
+  --status-live-dark: #34d399;
+  --status-live-bg-dark: rgb(16 185 129 / 0.14);
+  --status-ingress-dark: #38bdf8;
+  --status-ingress-bg-dark: rgb(56 189 248 / 0.14);
+  --status-egress-dark: #c084fc;
+  --status-egress-bg-dark: rgb(192 132 252 / 0.14);
+  --status-danger-dark: #f87171;
+
+  --chart-ingress-dark: #38bdf8;
+  --chart-egress-dark: #c084fc;
+  --chart-tcp-dark: #38bdf8;
+  --chart-udp-dark: #fbbf24;
+  --chart-other-dark: #34d399;
+
+  --scrollbar-thumb-dark: #64748b;
+  --scrollbar-track-dark: #111620;
+
+  /* Base light fallback values for browsers without light-dark() */
+  --surface-canvas: var(--surface-canvas-light);
+  --surface-card: var(--surface-card-light);
+  --surface-elevated: var(--surface-elevated-light);
+  --surface-subtle: var(--surface-subtle-light);
+  --surface-hover: var(--surface-hover-light);
+  --surface-glass: var(--surface-glass-light);
+  --ink-primary: var(--ink-primary-light);
+  --ink-secondary: var(--ink-secondary-light);
+  --ink-muted: var(--ink-muted-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-control: var(--border-control-light);
+  --accent-primary: var(--accent-primary-light);
+  --accent-primary-ink: var(--accent-primary-ink-light);
+  --accent-ring: var(--accent-ring-light);
+  --accent-brand: var(--accent-brand-light);
+  --status-live: var(--status-live-light);
+  --status-live-bg: var(--status-live-bg-light);
+  --status-ingress: var(--status-ingress-light);
+  --status-ingress-bg: var(--status-ingress-bg-light);
+  --status-egress: var(--status-egress-light);
+  --status-egress-bg: var(--status-egress-bg-light);
+  --status-danger: var(--status-danger-light);
+  --chart-ingress: var(--chart-ingress-light);
+  --chart-egress: var(--chart-egress-light);
+  --chart-tcp: var(--chart-tcp-light);
+  --chart-udp: var(--chart-udp-light);
+  --chart-other: var(--chart-other-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --scrollbar-track: var(--scrollbar-track-light);
+
+  /* Fallback for browsers without light-dark() when OS prefers dark */
+  @media (prefers-color-scheme: dark) {
+    --surface-canvas: var(--surface-canvas-dark);
+    --surface-card: var(--surface-card-dark);
+    --surface-elevated: var(--surface-elevated-dark);
+    --surface-subtle: var(--surface-subtle-dark);
+    --surface-hover: var(--surface-hover-dark);
+    --surface-glass: var(--surface-glass-dark);
+    --ink-primary: var(--ink-primary-dark);
+    --ink-secondary: var(--ink-secondary-dark);
+    --ink-muted: var(--ink-muted-dark);
+    --border-subtle: var(--border-subtle-dark);
+    --border-control: var(--border-control-dark);
+    --accent-primary: var(--accent-primary-dark);
+    --accent-primary-ink: var(--accent-primary-ink-dark);
+    --accent-ring: var(--accent-ring-dark);
+    --accent-brand: var(--accent-brand-dark);
+    --status-live: var(--status-live-dark);
+    --status-live-bg: var(--status-live-bg-dark);
+    --status-ingress: var(--status-ingress-dark);
+    --status-ingress-bg: var(--status-ingress-bg-dark);
+    --status-egress: var(--status-egress-dark);
+    --status-egress-bg: var(--status-egress-bg-dark);
+    --status-danger: var(--status-danger-dark);
+    --chart-ingress: var(--chart-ingress-dark);
+    --chart-egress: var(--chart-egress-dark);
+    --chart-tcp: var(--chart-tcp-dark);
+    --chart-udp: var(--chart-udp-dark);
+    --chart-other: var(--chart-other-dark);
+    --scrollbar-thumb: var(--scrollbar-thumb-dark);
+    --scrollbar-track: var(--scrollbar-track-dark);
+  }
+
+  /* Modern automatic light-dark() tokens keyed off root color-scheme */
+  @supports (color: light-dark(white, black)) {
+    --surface-canvas: light-dark(var(--surface-canvas-light), var(--surface-canvas-dark));
+    --surface-card: light-dark(var(--surface-card-light), var(--surface-card-dark));
+    --surface-elevated: light-dark(var(--surface-elevated-light), var(--surface-elevated-dark));
+    --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+    --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+    --surface-glass: light-dark(var(--surface-glass-light), var(--surface-glass-dark));
+    --ink-primary: light-dark(var(--ink-primary-light), var(--ink-primary-dark));
+    --ink-secondary: light-dark(var(--ink-secondary-light), var(--ink-secondary-dark));
+    --ink-muted: light-dark(var(--ink-muted-light), var(--ink-muted-dark));
+    --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-control: light-dark(var(--border-control-light), var(--border-control-dark));
+    --accent-primary: light-dark(var(--accent-primary-light), var(--accent-primary-dark));
+    --accent-primary-ink: light-dark(var(--accent-primary-ink-light), var(--accent-primary-ink-dark));
+    --accent-ring: light-dark(var(--accent-ring-light), var(--accent-ring-dark));
+    --accent-brand: light-dark(var(--accent-brand-light), var(--accent-brand-dark));
+    --status-live: light-dark(var(--status-live-light), var(--status-live-dark));
+    --status-live-bg: light-dark(var(--status-live-bg-light), var(--status-live-bg-dark));
+    --status-ingress: light-dark(var(--status-ingress-light), var(--status-ingress-dark));
+    --status-ingress-bg: light-dark(var(--status-ingress-bg-light), var(--status-ingress-bg-dark));
+    --status-egress: light-dark(var(--status-egress-light), var(--status-egress-dark));
+    --status-egress-bg: light-dark(var(--status-egress-bg-light), var(--status-egress-bg-dark));
+    --status-danger: light-dark(var(--status-danger-light), var(--status-danger-dark));
+    --chart-ingress: light-dark(var(--chart-ingress-light), var(--chart-ingress-dark));
+    --chart-egress: light-dark(var(--chart-egress-light), var(--chart-egress-dark));
+    --chart-tcp: light-dark(var(--chart-tcp-light), var(--chart-tcp-dark));
+    --chart-udp: light-dark(var(--chart-udp-light), var(--chart-udp-dark));
+    --chart-other: light-dark(var(--chart-other-light), var(--chart-other-dark));
+    --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+  }
+
+  /* Reflect <meta name="color-scheme"> back into CSS so light-dark() and native UI follow overrides */
+  color-scheme: light dark;
+  accent-color: var(--accent-brand);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.5;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  --background: 0 0% 100%;
-  --foreground: 222.2 84% 4.9%;
-  --card: 0 0% 100%;
-  --card-foreground: 222.2 84% 4.9%;
-  --popover: 0 0% 100%;
-  --popover-foreground: 222.2 84% 4.9%;
-  --primary: 222.2 47.4% 11.2%;
-  --primary-foreground: 210 40% 98%;
-  --secondary: 210 40% 96.1%;
-  --secondary-foreground: 222.2 47.4% 11.2%;
-  --muted: 210 40% 96.1%;
-  --muted-foreground: 215.4 16.3% 46.9%;
-  --accent: 210 40% 96.1%;
-  --accent-foreground: 222.2 47.4% 11.2%;
-  --destructive: 0 84.2% 60.2%;
-  --destructive-foreground: 210 40% 98%;
-  --border: 214.3 31.8% 91.4%;
-  --input: 214.3 31.8% 91.4%;
-  --ring: 222.2 84% 4.9%;
 }
 
-.dark {
-  --background: 222.2 84% 4.9%;
-  --foreground: 210 40% 98%;
-  --card: 222.2 84% 4.9%;
-  --card-foreground: 210 40% 98%;
-  --popover: 222.2 84% 4.9%;
-  --popover-foreground: 210 40% 98%;
-  --primary: 210 40% 98%;
-  --primary-foreground: 222.2 47.4% 11.2%;
-  --secondary: 217.2 32.6% 17.5%;
-  --secondary-foreground: 210 40% 98%;
-  --muted: 217.2 32.6% 17.5%;
-  --muted-foreground: 215 20.2% 65.1%;
-  --accent: 217.2 32.6% 17.5%;
-  --accent-foreground: 210 40% 98%;
-  --destructive: 0 62.8% 30.6%;
-  --destructive-foreground: 210 40% 98%;
-  --border: 217.2 32.6% 17.5%;
-  --input: 217.2 32.6% 17.5%;
-  --ring: 212.7 26.8% 83.9%;
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --surface-canvas: var(--surface-canvas-dark);
+  --surface-card: var(--surface-card-dark);
+  --surface-elevated: var(--surface-elevated-dark);
+  --surface-subtle: var(--surface-subtle-dark);
+  --surface-hover: var(--surface-hover-dark);
+  --surface-glass: var(--surface-glass-dark);
+  --ink-primary: var(--ink-primary-dark);
+  --ink-secondary: var(--ink-secondary-dark);
+  --ink-muted: var(--ink-muted-dark);
+  --border-subtle: var(--border-subtle-dark);
+  --border-control: var(--border-control-dark);
+  --accent-primary: var(--accent-primary-dark);
+  --accent-primary-ink: var(--accent-primary-ink-dark);
+  --accent-ring: var(--accent-ring-dark);
+  --accent-brand: var(--accent-brand-dark);
+  --status-live: var(--status-live-dark);
+  --status-live-bg: var(--status-live-bg-dark);
+  --status-ingress: var(--status-ingress-dark);
+  --status-ingress-bg: var(--status-ingress-bg-dark);
+  --status-egress: var(--status-egress-dark);
+  --status-egress-bg: var(--status-egress-bg-dark);
+  --status-danger: var(--status-danger-dark);
+  --chart-ingress: var(--chart-ingress-dark);
+  --chart-egress: var(--chart-egress-dark);
+  --chart-tcp: var(--chart-tcp-dark);
+  --chart-udp: var(--chart-udp-dark);
+  --chart-other: var(--chart-other-dark);
+  --scrollbar-thumb: var(--scrollbar-thumb-dark);
+  --scrollbar-track: var(--scrollbar-track-dark);
 }
 
-* {
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+  --surface-canvas: var(--surface-canvas-light);
+  --surface-card: var(--surface-card-light);
+  --surface-elevated: var(--surface-elevated-light);
+  --surface-subtle: var(--surface-subtle-light);
+  --surface-hover: var(--surface-hover-light);
+  --surface-glass: var(--surface-glass-light);
+  --ink-primary: var(--ink-primary-light);
+  --ink-secondary: var(--ink-secondary-light);
+  --ink-muted: var(--ink-muted-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-control: var(--border-control-light);
+  --accent-primary: var(--accent-primary-light);
+  --accent-primary-ink: var(--accent-primary-ink-light);
+  --accent-ring: var(--accent-ring-light);
+  --accent-brand: var(--accent-brand-light);
+  --status-live: var(--status-live-light);
+  --status-live-bg: var(--status-live-bg-light);
+  --status-ingress: var(--status-ingress-light);
+  --status-ingress-bg: var(--status-ingress-bg-light);
+  --status-egress: var(--status-egress-light);
+  --status-egress-bg: var(--status-egress-bg-light);
+  --status-danger: var(--status-danger-light);
+  --chart-ingress: var(--chart-ingress-light);
+  --chart-egress: var(--chart-egress-light);
+  --chart-tcp: var(--chart-tcp-light);
+  --chart-udp: var(--chart-udp-light);
+  --chart-other: var(--chart-other-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --scrollbar-track: var(--scrollbar-track-light);
+}
+
+/* Theme toggle icon visibility driven purely by CSS (works even without JS) */
+.theme-toggle .icon-to-light {
+  display: none;
+}
+.theme-toggle .icon-to-dark {
+  display: inline-flex;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle .icon-to-light {
+    display: inline-flex;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle .icon-to-dark {
+    display: none;
+  }
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle .icon-to-light {
+  display: inline-flex;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle .icon-to-dark {
+  display: none;
+}
+
+/* Higher contrast reinforcement when requested */
+@media (prefers-contrast: more) {
+  :root {
+    --border-subtle: var(--border-control);
+    --ink-muted: var(--ink-secondary);
+  }
+}
+
+/* Forced Colors (Windows High Contrast) system fallbacks */
+@media (forced-colors: active) {
+  :root {
+    --surface-canvas: Canvas;
+    --surface-card: Canvas;
+    --surface-elevated: Canvas;
+    --surface-subtle: Canvas;
+    --ink-primary: CanvasText;
+    --ink-secondary: CanvasText;
+    --ink-muted: CanvasText;
+    --border-subtle: CanvasText;
+    --border-control: ButtonBorder;
+    --accent-brand: Highlight;
+    --accent-ring: Highlight;
+    --chart-ingress: Highlight;
+    --chart-egress: CanvasText;
+    --chart-tcp: Highlight;
+    --chart-udp: CanvasText;
+    --chart-other: GrayText;
+  }
+}
+
+/* Legacy WebKit scrollbar fallback (never conflicts with standard scrollbar-color) */
+@supports not (scrollbar-color: auto) {
+  :root,
+  .table-scroll-region {
+    scrollbar-width: auto;
+  }
+
+  :root::-webkit-scrollbar,
+  .table-scroll-region::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  :root::-webkit-scrollbar-thumb,
+  .table-scroll-region::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  :root::-webkit-scrollbar-track,
+  .table-scroll-region::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* ============================================================================
+   2. Base Typography & Natural Interactions (typography, natural-interactions)
+   ============================================================================ */
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  min-height: 100vh;
-  background-color: hsl(var(--background));
-  color: hsl(var(--foreground));
+  min-block-size: 100dvh;
+  background-color: var(--surface-canvas);
+  color: var(--ink-primary);
+  text-align: start;
+}
+
+h1,
+h2,
+h3,
+th {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
 }
 
 code,
-pre {
-  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, SFMono-Regular, Menlo, monospace;
+pre,
+.font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clear accessible focus ring across all interactive controls */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pressable {
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, scale 120ms ease-out;
+  }
+  .pressable:active:not(:disabled) {
+    scale: 0.97;
+  }
+}
+
+/* ============================================================================
+   3. Sticky Compact Top Bar & Anchor-Positioned Tab Underline
+   ============================================================================ */
+.app-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 20;
+  background-color: var(--surface-glass);
+  backdrop-filter: blur(12px);
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.nav-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nav-tabs::before {
+  content: "";
+  position: absolute;
+  position-anchor: --active-nav-tab;
+  inset-block-start: calc(anchor(self-end) - 2px);
+  inset-inline-start: calc(anchor(self-start) + 0.5rem);
+  inset-inline-end: calc(anchor(self-end) + 0.5rem);
+  border-block-end: 2px solid var(--accent-brand);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nav-tabs::before {
+    transition: inset 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+.nav-tab-item[data-active="true"] {
+  anchor-name: --active-nav-tab;
+}
+
+@supports not (position-anchor: --active-nav-tab) {
+  .nav-tabs::before {
+    content: none;
+  }
+
+  .nav-tab-item[data-active="true"] > button {
+    border-block-end: 2px solid var(--accent-brand);
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+}
+
+/* ============================================================================
+   4. Same-Document View Transitions (same-document-transitions)
+   ============================================================================ */
+.view-stage {
+  view-transition-name: main-view;
+}
+
+::view-transition-old(main-view),
+::view-transition-new(main-view) {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+   5. Layout Containment & Card Responsiveness (card, interactions-in-complex-layouts)
+   ============================================================================ */
+.metric-card {
+  container-type: inline-size;
+}
+
+.cv-panel {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 300px;
+}
+
+@supports not (content-visibility: auto) {
+  .cv-panel {
+    contain: layout style paint;
+  }
+}
+
+/* ============================================================================
+   6. Responsive Sortable Data Table (responsive-table, sortable-table, single-line-overflow)
+   ============================================================================ */
+.table-scroll-region {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(68dvh, 720px);
+  container-type: inline-size;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+.data-table {
+  width: 100%;
+  min-inline-size: 44rem;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.data-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background-color: var(--surface-card);
+}
+
+.data-table th {
+  border-block-end: 1px solid var(--border-subtle);
+  background-color: var(--surface-card);
+}
+
+.data-table th:has(> button.sort-header-btn) {
+  padding: 0;
+}
+
+.sort-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  width: 100%;
+  min-block-size: 2.5rem;
+  padding: 0.5rem 0.75rem;
+  background: transparent;
+  border: 0;
+  color: var(--ink-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: start;
+  cursor: pointer;
+}
+
+.sort-header-btn:hover {
+  color: var(--ink-primary);
+}
+
+.data-table th[aria-sort] .sort-header-btn {
+  color: var(--ink-primary);
+}
+
+/* CSS-driven sort icons keyed solely from th[aria-sort] */
+.sort-icon-asc,
+.sort-icon-desc {
+  display: none;
+}
+
+.sort-icon-idle {
+  opacity: 0.35;
+}
+
+.data-table th[aria-sort="ascending"] .sort-icon-asc {
+  display: inline-flex;
+  color: var(--accent-brand);
+}
+
+.data-table th[aria-sort="ascending"] .sort-icon-idle,
+.data-table th[aria-sort="descending"] .sort-icon-idle {
+  display: none;
+}
+
+.data-table th[aria-sort="descending"] .sort-icon-desc {
+  display: inline-flex;
+  color: var(--accent-brand);
+}
+
+/* Single-line truncation without losing DOM text for search/copy/AT */
+.cell-truncate {
+  display: block;
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Narrow container stacked card layout for responsive tables */
+@container (width < 640px) {
+  .responsive-stack-table {
+    min-inline-size: 0;
+  }
+
+  .responsive-stack-table,
+  .responsive-stack-table thead,
+  .responsive-stack-table tbody,
+  .responsive-stack-table tr,
+  .responsive-stack-table th,
+  .responsive-stack-table td {
+    display: block;
+  }
+
+  .responsive-stack-table thead {
+    display: none;
+  }
+
+  .responsive-stack-table tbody tr {
+    padding: 0.75rem;
+    margin-block-end: 0.75rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: 0.75rem;
+    background-color: var(--surface-card);
+  }
+
+  .responsive-stack-table tbody td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.3rem 0;
+    border: 0;
+  }
+
+  .responsive-stack-table tbody td[data-label]::before {
+    content: attr(data-label);
+    color: var(--ink-muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+}
+
+/* ============================================================================
+   7. Native Top-Layer Modal <dialog> (dialog, animate-to-from-top-layer,
+      light-dismiss-a-dialog, prevent-page-scroll-under-modal-dialog)
+   ============================================================================ */
+dialog.detail-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(34rem, calc(100vw - 2rem));
+  max-block-size: min(85dvh, 42rem);
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  background-color: var(--surface-elevated);
+  color: var(--ink-primary);
+  box-shadow: 0 24px 64px -16px rgb(0 0 0 / 0.35);
+  opacity: 0;
+
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 220ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(8px) scale(0.97);
+  }
+}
+
+dialog.detail-dialog:modal {
+  /* Prevent scroll chaining inside dialog to underlying page */
+  overscroll-behavior: contain;
+}
+
+dialog.detail-dialog::backdrop {
+  background-color: rgb(0 0 0 / 0);
+  backdrop-filter: blur(0px);
+  /* Required so ::backdrop becomes a non-scrollable scroll container honoring overscroll-behavior */
+  overflow: hidden;
+  overscroll-behavior: contain;
+
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 220ms;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+dialog.detail-dialog[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+
+    @starting-style {
+      transform: translateY(8px) scale(0.97);
+    }
+  }
+
+  &::backdrop {
+    background-color: rgb(0 0 0 / 0.48);
+    backdrop-filter: blur(6px);
+
+    @starting-style {
+      background-color: rgb(0 0 0 / 0);
+      backdrop-filter: blur(0px);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.detail-dialog,
+  dialog.detail-dialog::backdrop {
+    transition-duration: 100ms;
+  }
+}
+
+/* ============================================================================
+   8. Copy Button + Live Status Bubble (copy-button)
+   ============================================================================ */
+.copy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 1.75rem;
+  min-block-size: 1.75rem;
+  padding: 0.25rem;
+  border-radius: 0.375rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out;
+}
+
+.copy-btn:hover {
+  background-color: var(--surface-hover);
+  color: var(--ink-primary);
+}
+
+.copy-btn .copy-icon-done {
+  display: none;
+}
+
+.copy-btn[data-copied] .copy-icon-idle {
+  display: none;
+}
+
+.copy-btn[data-copied] .copy-icon-done {
+  display: inline-flex;
+  color: var(--status-live);
+}
+
+.copy-btn[data-failed] {
+  color: var(--status-danger);
+}
+
+.copy-tip {
+  position: absolute;
+  inset-inline-end: calc(100% + 0.375rem);
+  inset-block-start: 50%;
+  translate: 0 -50%;
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-card);
+  color: var(--ink-primary);
+  font-size: 0.7rem;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+
+.copy-btn[data-copied] + .copy-tip,
+.copy-btn[data-failed] + .copy-tip {
+  opacity: 1;
+}
+
+/* ============================================================================
+   9. Single-Line Truncation Reveal (single-line-overflow)
+   ============================================================================ */
+@property --truncated {
+  syntax: "<integer>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@keyframes truncated {
+  from,
+  to {
+    --truncated: 1;
+  }
+}
+
+.truncate-reveal {
+  display: block;
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: truncated linear both;
+  animation-timeline: scroll(self inline);
+}
+
+.truncate-reveal.is-truncated {
+  --truncated: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Outside the style query: a container cannot query itself */
+  .talker-row:is(:hover, :focus-visible) .truncate-reveal,
+  .truncate-reveal:is(:hover, :focus-visible) {
+    text-overflow: clip;
+  }
+
+  @container style(--truncated: 1) {
+    .talker-row:is(:hover, :focus-visible) .truncate-reveal > span,
+    .truncate-reveal:is(:hover, :focus-visible) > span {
+      display: inline-block;
+      margin-inline-start: 100%;
+      translate: calc(1px - 100%);
+      transition: margin-inline-start 2s ease-in, translate 2s ease-in;
+    }
+
+    .talker-row:is(:hover, :focus-visible) .truncate-reveal:dir(rtl) > span,
+    .truncate-reveal:is(:hover, :focus-visible):dir(rtl) > span {
+      translate: calc(100% - 1px);
+    }
+  }
+
+  /* Fallback for browsers without scroll-driven animations or container style queries */
+  .talker-row:is(:hover, :focus-visible) .truncate-reveal.is-truncated > span,
+  .truncate-reveal.is-truncated:is(:hover, :focus-visible) > span {
+    display: inline-block;
+    margin-inline-start: 100%;
+    translate: calc(1px - 100%);
+    transition: margin-inline-start 2s ease-in, translate 2s ease-in;
+  }
+
+  .talker-row:is(:hover, :focus-visible) .truncate-reveal.is-truncated:dir(rtl) > span,
+  .truncate-reveal.is-truncated:is(:hover, :focus-visible):dir(rtl) > span {
+    translate: calc(100% - 1px);
+  }
+}
+
+/* ============================================================================
+   10. Per-Interface Breakdown Cards & Native Disclosures (card, accordion)
+   ============================================================================ */
+.iface-card {
+  container-type: inline-size;
+}
+
+.iface-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.iface-card-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+}
+
+@container (inline-size >= 34rem) {
+  .iface-card-head {
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  .iface-card-metrics {
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: flex-start;
+    flex-shrink: 0;
+    gap: 0.125rem;
+  }
+}
+
+.iface-bar-track {
+  position: relative;
+  height: 0.5rem;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 9999px;
+  background-color: var(--surface-subtle);
+}
+
+.iface-bar-fill {
+  display: flex;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 9999px;
+}
+
+@media (forced-colors: active) {
+  .iface-bar-track {
+    border: 1px solid CanvasText;
+  }
+
+  .iface-bar-in {
+    forced-color-adjust: none;
+    background-color: Highlight !important;
+  }
+
+  .iface-bar-out {
+    forced-color-adjust: none;
+    background-color: CanvasText !important;
+  }
+}
+
+.iface-disclosure > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-block-size: 2rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 0.375rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--ink-muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 150ms ease-out, color 150ms ease-out;
+}
+
+.iface-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.iface-disclosure > summary:hover {
+  background-color: var(--surface-hover);
+  color: var(--ink-primary);
+}
+
+.iface-disclosure > summary::before {
+  content: "";
+  inline-size: 0.9em;
+  block-size: 0.9em;
+  flex-shrink: 0;
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.iface-disclosure > summary:dir(rtl)::before {
+  rotate: 90deg;
+}
+
+.iface-disclosure[open] > summary::before {
+  rotate: 0deg;
+}
+
+.iface-disclosure > summary > .disclosure-label-open {
+  display: none;
+}
+
+.iface-disclosure[open] > summary > .disclosure-label-closed {
+  display: none;
+}
+
+.iface-disclosure[open] > summary > .disclosure-label-open {
+  display: inline;
+}
+
+.iface-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.iface-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .iface-disclosure > summary::before {
+    transition: rotate 200ms ease-out;
+  }
+
+  .iface-disclosure::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 240ms;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
 }

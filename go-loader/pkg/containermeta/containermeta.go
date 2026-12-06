@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,201 +18,455 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	defaultDockerSocket = "/var/run/docker.sock"
+	defaultCgroupRoot   = "/sys/fs/cgroup"
+	defaultProcRoot     = "/proc"
+	defaultSysClassNet  = "/sys/class/net"
+	perRequestTimeout   = 2 * time.Second
+	maxRefreshTimeout   = 15 * time.Second
+)
+
 type ContainerInfo struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Image      string `json:"image"`
 	Pid        int    `json:"pid"`
 	CgroupPath string `json:"cgroupPath"`
+	HostNetNS  bool   `json:"-"`
+	NetNSInode uint64 `json:"-"`
+}
+
+type Config struct {
+	DockerSocket    string
+	CgroupRoot      string
+	ProcRoot        string
+	SysClassNet     string
+	RefreshInterval time.Duration
+	// Optional hook for inspecting links in a container netns (primarily for testing).
+	InspectNetNS func(procRoot string, pid int) ([]NetNSLink, error)
 }
 
 type Resolver struct {
 	client          *http.Client
+	transport       *http.Transport
 	logger          *zap.Logger
+	cgroupRoot      string
+	procRoot        string
+	sysClassNet     string
+	hostNetNSIno    uint64
 	refreshInterval time.Duration
+	inspectNetNS    func(procRoot string, pid int) ([]NetNSLink, error)
+
+	refreshMu       sync.Mutex
 	mu              sync.RWMutex
-	byCgroupID      map[uint64]*ContainerInfo
+	byCgroupID      map[uint64]ContainerInfo
+	byInterface     map[string][]ContainerInfo
+	hostVethByNetNS map[NetNSLinkKey]HostVethInfo
 	lastRefresh     time.Time
 }
 
 func NewResolver(ctx context.Context, logger *zap.Logger, refreshInterval time.Duration) (*Resolver, error) {
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/docker.sock")
-		},
+	socketPath := os.Getenv("DOCKER_SOCK")
+	if socketPath == "" {
+		socketPath = defaultDockerSocket
 	}
-	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
-	r := &Resolver{
-		client:          client,
-		logger:          logger,
-		refreshInterval: refreshInterval,
-		byCgroupID:      make(map[uint64]*ContainerInfo),
+	cgroupRoot := os.Getenv("CGROUP_ROOT")
+	if cgroupRoot == "" {
+		cgroupRoot = defaultCgroupRoot
+	}
+	return NewResolverWithConfig(ctx, logger, Config{
+		DockerSocket:    socketPath,
+		CgroupRoot:      cgroupRoot,
+		ProcRoot:        defaultProcRoot,
+		RefreshInterval: refreshInterval,
+	})
+}
+
+func NewResolverWithConfig(ctx context.Context, logger *zap.Logger, cfg Config) (*Resolver, error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if cfg.DockerSocket == "" {
+		cfg.DockerSocket = defaultDockerSocket
+	}
+	if cfg.CgroupRoot == "" {
+		cfg.CgroupRoot = defaultCgroupRoot
+	}
+	if cfg.ProcRoot == "" {
+		cfg.ProcRoot = defaultProcRoot
+	}
+	if cfg.SysClassNet == "" {
+		cfg.SysClassNet = defaultSysClassNet
+	}
+	if cfg.RefreshInterval <= 0 {
+		cfg.RefreshInterval = 30 * time.Second
+	}
+	inspectFn := cfg.InspectNetNS
+	if inspectFn == nil {
+		inspectFn = inspectNetNSLinks
 	}
 
-	r.refresh(ctx)
+	if _, err := os.Stat(cfg.DockerSocket); err != nil {
+		return nil, fmt.Errorf("docker socket %s unavailable: %w", cfg.DockerSocket, err)
+	}
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: perRequestTimeout}).DialContext(ctx, "unix", cfg.DockerSocket)
+		},
+		MaxIdleConns:          4,
+		IdleConnTimeout:       30 * time.Second,
+		DisableCompression:    true,
+		ResponseHeaderTimeout: perRequestTimeout,
+	}
+	client := &http.Client{Transport: transport}
+
+	hostNetNSIno, _ := readNetNSInode(filepath.Join(cfg.ProcRoot, "self", "ns", "net"))
+
+	r := &Resolver{
+		client:          client,
+		transport:       transport,
+		logger:          logger,
+		cgroupRoot:      cfg.CgroupRoot,
+		procRoot:        cfg.ProcRoot,
+		sysClassNet:     cfg.SysClassNet,
+		hostNetNSIno:    hostNetNSIno,
+		refreshInterval: cfg.RefreshInterval,
+		inspectNetNS:    inspectFn,
+		byCgroupID:      make(map[uint64]ContainerInfo),
+		byInterface:     make(map[string][]ContainerInfo),
+		hostVethByNetNS: make(map[NetNSLinkKey]HostVethInfo),
+	}
+
+	if err := r.refresh(ctx); err != nil {
+		transport.CloseIdleConnections()
+		return nil, fmt.Errorf("initial docker metadata refresh failed: %w", err)
+	}
+
 	go r.run(ctx)
 	return r, nil
 }
 
+// LookupCgroupID returns a copy of ContainerInfo for the given cgroup ID, or nil if not a container.
 func (r *Resolver) LookupCgroupID(cgroupID uint64) *ContainerInfo {
+	if r == nil || cgroupID == 0 {
+		return nil
+	}
+	r.mu.RLock()
+	info, ok := r.byCgroupID[cgroupID]
+	r.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	copyInfo := info
+	return &copyInfo
+}
+
+// InterfaceContainers returns a snapshot mapping host interface names (e.g. veth*, br-*, docker0)
+// to the deduplicated, sorted list of running containers attached to them.
+func (r *Resolver) InterfaceContainers() map[string][]ContainerInfo {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if info, ok := r.byCgroupID[cgroupID]; ok {
-		return info
+	if len(r.byInterface) == 0 {
+		return nil
 	}
-	return nil
+	out := make(map[string][]ContainerInfo, len(r.byInterface))
+	for iface, list := range r.byInterface {
+		copied := make([]ContainerInfo, len(list))
+		copy(copied, list)
+		out[iface] = copied
+	}
+	return out
+}
+
+// LookupHostVeth resolves a (containerNetNSInode, containerIfIndex) pair to its host veth peer.
+func (r *Resolver) LookupHostVeth(netNSInode uint64, containerIfIndex uint32) (HostVethInfo, bool) {
+	if r == nil || netNSInode == 0 || containerIfIndex == 0 {
+		return HostVethInfo{}, false
+	}
+	r.mu.RLock()
+	info, ok := r.hostVethByNetNS[NetNSLinkKey{NetNSInode: netNSInode, IfIndex: containerIfIndex}]
+	r.mu.RUnlock()
+	return info, ok
 }
 
 func (r *Resolver) Snapshot() []ContainerInfo {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	entries := make([]ContainerInfo, 0, len(r.byCgroupID))
 	for _, info := range r.byCgroupID {
-		if info == nil {
-			continue
-		}
-		entries = append(entries, *info)
+		entries = append(entries, info)
 	}
 	return entries
 }
 
-func (r *Resolver) RefreshIfStale(ctx context.Context, minInterval time.Duration) bool {
-	r.mu.RLock()
-	lastRefresh := r.lastRefresh
-	r.mu.RUnlock()
-	if time.Since(lastRefresh) < minInterval {
-		return false
+// TriggerRefreshAsync triggers a non-blocking background refresh if the cache is older than minInterval.
+func (r *Resolver) TriggerRefreshAsync(ctx context.Context, minInterval time.Duration) {
+	if r == nil {
+		return
 	}
-	r.refresh(ctx)
-	return true
+	r.mu.RLock()
+	stale := time.Since(r.lastRefresh) >= minInterval
+	r.mu.RUnlock()
+	if !stale {
+		return
+	}
+	if !r.refreshMu.TryLock() {
+		return
+	}
+	go func() {
+		defer r.refreshMu.Unlock()
+		if err := r.refreshLocked(ctx); err != nil && ctx.Err() == nil {
+			r.logger.Debug("Async Docker metadata refresh failed", zap.Error(err))
+		}
+	}()
 }
 
 func (r *Resolver) run(ctx context.Context) {
 	ticker := time.NewTicker(r.refreshInterval)
 	defer ticker.Stop()
+	defer r.transport.CloseIdleConnections()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.refresh(ctx)
+			if err := r.refresh(ctx); err != nil && ctx.Err() == nil {
+				r.logger.Warn("Periodic Docker metadata refresh failed", zap.Error(err))
+			}
 		}
 	}
 }
 
-func (r *Resolver) refresh(ctx context.Context) {
-	refreshCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+func (r *Resolver) refresh(ctx context.Context) error {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	return r.refreshLocked(ctx)
+}
+
+func (r *Resolver) refreshLocked(ctx context.Context) error {
+	refreshCtx, cancel := context.WithTimeout(ctx, maxRefreshTimeout)
 	defer cancel()
 
-	request, err := http.NewRequestWithContext(refreshCtx, http.MethodGet, "http://unix/containers/json?all=1", nil)
+	listCtx, listCancel := context.WithTimeout(refreshCtx, perRequestTimeout)
+	request, err := http.NewRequestWithContext(listCtx, http.MethodGet, "http://unix/containers/json", nil)
 	if err != nil {
-		r.logger.Warn("Failed to create Docker API request", zap.Error(err))
-		return
+		listCancel()
+		return fmt.Errorf("create docker list request: %w", err)
 	}
 
 	response, err := r.client.Do(request)
 	if err != nil {
-		r.logger.Warn("Failed to query Docker API", zap.Error(err))
-		return
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		r.logger.Warn("Docker API returned error", zap.Int("status", response.StatusCode))
-		return
+		listCancel()
+		return fmt.Errorf("query docker API: %w", err)
 	}
 
 	var containers []dockerContainer
-	if err := json.NewDecoder(response.Body).Decode(&containers); err != nil {
-		r.logger.Warn("Failed to decode Docker API response", zap.Error(err))
-		return
+	statusCode := response.StatusCode
+	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
+		err = json.NewDecoder(response.Body).Decode(&containers)
+	}
+	response.Body.Close()
+	listCancel()
+
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("docker API returned status %d", statusCode)
+	}
+	if err != nil {
+		return fmt.Errorf("decode docker containers list: %w", err)
 	}
 
-	// First pass: build info for all containers, track network_mode:container:* relationships.
-	type containerEntry struct {
-		info     *ContainerInfo
-		cgroupID uint64
-		// networkParentID is set when NetworkMode is "container:<id>".
-		networkParentID string
+	updated := make(map[uint64]ContainerInfo, len(containers))
+	ifaceBuckets := make(map[string]map[string]ContainerInfo)
+	addIfaceContainer := func(ifName string, info ContainerInfo) {
+		if ifName == "" {
+			return
+		}
+		bucket := ifaceBuckets[ifName]
+		if bucket == nil {
+			bucket = make(map[string]ContainerInfo)
+			ifaceBuckets[ifName] = bucket
+		}
+		bucket[info.ID] = info
 	}
-	entries := make([]containerEntry, 0, len(containers))
-	containerIDToCgroupID := make(map[string]uint64)
+
+	networksByID, networksByName := r.listNetworks(refreshCtx)
+	hostIfNameByIndex, bridgeMasterByIfName := readHostSysClassNet(r.sysClassNet)
+
+	isolatedByNetNS := make(map[uint64][]ContainerInfo)
+	pidByNetNS := make(map[uint64]int)
+	bridgesByNetNS := make(map[uint64]map[string]struct{})
 
 	for _, container := range containers {
+		if refreshCtx.Err() != nil {
+			return refreshCtx.Err()
+		}
+
 		name := container.ID
 		if len(container.Names) > 0 {
 			name = strings.TrimPrefix(container.Names[0], "/")
 		}
-		info := &ContainerInfo{ID: container.ID, Name: name, Image: container.Image}
-		result, err := r.inspectContainer(refreshCtx, container.ID)
-		if err != nil || result.Pid == 0 {
-			r.logger.Warn("Failed to resolve container PID", zap.String("name", name), zap.String("id", container.ID), zap.Error(err))
-			continue
-		}
-		info.Pid = result.Pid
 
-		cgroupPath, err := readCgroupPath(result.Pid)
-		if err != nil {
-			r.logger.Warn("Failed to read cgroup path", zap.Int("pid", result.Pid), zap.Error(err))
-			continue
-		}
-		fullPath := cgroupFullPath(cgroupPath)
-		info.CgroupPath = fullPath
-		cgroupID, err := cgroupIDFromFullPath(fullPath)
-		if err != nil {
-			r.logger.Debug("Failed to resolve cgroup ID", zap.String("name", name), zap.String("path", cgroupPath), zap.Error(err))
-			continue
-		}
-
-		var networkParentID string
-		if strings.HasPrefix(result.NetworkMode, "container:") {
-			networkParentID = strings.TrimPrefix(result.NetworkMode, "container:")
-			r.logger.Debug("Container shares network namespace",
+		inspectCtx, inspectCancel := context.WithTimeout(refreshCtx, perRequestTimeout)
+		result, err := r.inspectContainer(inspectCtx, container.ID)
+		inspectCancel()
+		if err != nil || result.Pid <= 0 {
+			r.logger.Debug("Skipping container without running PID",
 				zap.String("name", name),
-				zap.String("networkParent", networkParentID))
+				zap.String("id", container.ID),
+				zap.Error(err))
+			continue
 		}
 
-		containerIDToCgroupID[container.ID] = cgroupID
-		entries = append(entries, containerEntry{info: info, cgroupID: cgroupID, networkParentID: networkParentID})
-	}
+		cgroupPath, err := readCgroupPath(r.procRoot, result.Pid)
+		if err != nil {
+			r.logger.Debug("Failed to read container cgroup path",
+				zap.String("name", name),
+				zap.Int("pid", result.Pid),
+				zap.Error(err))
+			continue
+		}
 
-	// Second pass: for containers sharing a network namespace (network_mode: container:<id>),
-	// also register them under the parent container's cgroup ID so that when the kernel reports
-	// the parent's cgroup ID we can still look them up.
-	updated := make(map[uint64]*ContainerInfo)
-	for _, entry := range entries {
-		updated[entry.cgroupID] = entry.info
+		fullPath := filepath.Join(r.cgroupRoot, cgroupPath)
+		cgroupID, err := inodeFromPath(fullPath)
+		if err != nil {
+			r.logger.Debug("Failed to resolve container cgroup ID",
+				zap.String("name", name),
+				zap.String("path", fullPath),
+				zap.Error(err))
+			continue
+		}
 
-		if entry.networkParentID != "" {
-			if parentCgroupID, ok := containerIDToCgroupID[entry.networkParentID]; ok {
-				// Ensure the parent's cgroup path is included so the eBPF program gets attached to it.
-				if _, exists := updated[parentCgroupID]; !exists {
-					// Find the parent entry and add it.
-					for _, pe := range entries {
-						if pe.cgroupID == parentCgroupID {
-							updated[parentCgroupID] = pe.info
-							r.logger.Info("Including network-parent container for cgroup attachment",
-								zap.String("parent", pe.info.Name),
-								zap.String("child", entry.info.Name),
-								zap.Uint64("parentCgroupID", parentCgroupID))
-							break
-						}
+		netNSIno, _ := readNetNSInode(filepath.Join(r.procRoot, fmt.Sprintf("%d", result.Pid), "ns", "net"))
+		hostNetNS := result.NetworkMode == "host"
+		if !hostNetNS && r.hostNetNSIno != 0 && netNSIno != 0 {
+			hostNetNS = netNSIno == r.hostNetNSIno
+		}
+
+		info := ContainerInfo{
+			ID:         container.ID,
+			Name:       name,
+			Image:      container.Image,
+			Pid:        result.Pid,
+			CgroupPath: fullPath,
+			HostNetNS:  hostNetNS,
+			NetNSInode: netNSIno,
+		}
+		updated[cgroupID] = info
+
+		if !hostNetNS {
+			for netName, netID := range result.Networks {
+				bridgeIf := resolveDockerBridgeName(netName, netID, networksByID, networksByName)
+				if bridgeIf == "" {
+					continue
+				}
+				addIfaceContainer(bridgeIf, info)
+				if netNSIno != 0 {
+					if bridgesByNetNS[netNSIno] == nil {
+						bridgesByNetNS[netNSIno] = make(map[string]struct{})
 					}
+					bridgesByNetNS[netNSIno][bridgeIf] = struct{}{}
+				}
+			}
+			if netNSIno != 0 {
+				isolatedByNetNS[netNSIno] = append(isolatedByNetNS[netNSIno], info)
+				if pidByNetNS[netNSIno] == 0 {
+					pidByNetNS[netNSIno] = result.Pid
 				}
 			}
 		}
 	}
 
+	hostVethByNetNS := make(map[NetNSLinkKey]HostVethInfo)
+	for netNSIno, ctrs := range isolatedByNetNS {
+		// Containers sharing a netns (e.g. network_mode: container:<vpn>) share its bridges too.
+		for bridgeIf := range bridgesByNetNS[netNSIno] {
+			for _, info := range ctrs {
+				addIfaceContainer(bridgeIf, info)
+			}
+		}
+
+		pid := pidByNetNS[netNSIno]
+		if pid <= 0 || r.inspectNetNS == nil {
+			continue
+		}
+		links, err := r.inspectNetNS(r.procRoot, pid)
+		if err != nil {
+			r.logger.Debug("Failed to inspect container network namespace links",
+				zap.Int("pid", pid),
+				zap.Uint64("netNSIno", netNSIno),
+				zap.Error(err))
+			continue
+		}
+		for _, link := range links {
+			if link.PeerIfIndex == 0 {
+				continue
+			}
+			if !link.CrossNetNS && link.PeerIfIndex == link.IfIndex {
+				continue
+			}
+			hostIfName := hostIfNameByIndex[link.PeerIfIndex]
+			if hostIfName == "" {
+				continue
+			}
+			hostVethByNetNS[NetNSLinkKey{NetNSInode: netNSIno, IfIndex: link.IfIndex}] = HostVethInfo{
+				IfIndex: link.PeerIfIndex,
+				IfName:  hostIfName,
+			}
+			for _, info := range ctrs {
+				addIfaceContainer(hostIfName, info)
+				if masterBridge := bridgeMasterByIfName[hostIfName]; masterBridge != "" {
+					addIfaceContainer(masterBridge, info)
+				}
+			}
+		}
+	}
+
+	byInterface := make(map[string][]ContainerInfo, len(ifaceBuckets))
+	for ifName, bucket := range ifaceBuckets {
+		list := make([]ContainerInfo, 0, len(bucket))
+		for _, info := range bucket {
+			list = append(list, info)
+		}
+		sort.Slice(list, func(i, j int) bool {
+			li := strings.ToLower(list[i].Name)
+			lj := strings.ToLower(list[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return list[i].ID < list[j].ID
+		})
+		byInterface[ifName] = list
+	}
+
 	r.mu.Lock()
 	r.byCgroupID = updated
+	r.byInterface = byInterface
+	r.hostVethByNetNS = hostVethByNetNS
 	r.lastRefresh = time.Now()
 	r.mu.Unlock()
+	return nil
 }
 
 type dockerContainer struct {
 	ID    string   `json:"Id"`
 	Names []string `json:"Names"`
 	Image string   `json:"Image"`
+}
+
+type dockerNetwork struct {
+	ID      string            `json:"Id"`
+	Name    string            `json:"Name"`
+	Driver  string            `json:"Driver"`
+	Options map[string]string `json:"Options"`
 }
 
 type dockerContainerInspect struct {
@@ -220,11 +476,117 @@ type dockerContainerInspect struct {
 	HostConfig struct {
 		NetworkMode string `json:"NetworkMode"`
 	} `json:"HostConfig"`
+	NetworkSettings struct {
+		Networks map[string]struct {
+			NetworkID string `json:"NetworkID"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
 }
 
 type containerInspectResult struct {
 	Pid         int
 	NetworkMode string
+	Networks    map[string]string
+}
+
+func (r *Resolver) listNetworks(ctx context.Context) (byID map[string]dockerNetwork, byName map[string]dockerNetwork) {
+	byID = make(map[string]dockerNetwork)
+	byName = make(map[string]dockerNetwork)
+
+	netCtx, cancel := context.WithTimeout(ctx, perRequestTimeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(netCtx, http.MethodGet, "http://unix/networks", nil)
+	if err != nil {
+		return byID, byName
+	}
+	response, err := r.client.Do(request)
+	if err != nil {
+		return byID, byName
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return byID, byName
+	}
+
+	var networks []dockerNetwork
+	if err := json.NewDecoder(response.Body).Decode(&networks); err != nil {
+		return byID, byName
+	}
+	for _, n := range networks {
+		if n.ID != "" {
+			byID[n.ID] = n
+		}
+		if n.Name != "" {
+			byName[n.Name] = n
+		}
+	}
+	return byID, byName
+}
+
+func resolveDockerBridgeName(
+	netName string,
+	netID string,
+	byID map[string]dockerNetwork,
+	byName map[string]dockerNetwork,
+) string {
+	if netName == "host" || netName == "none" {
+		return ""
+	}
+	var netMeta dockerNetwork
+	var hasMeta bool
+	if netID != "" {
+		netMeta, hasMeta = byID[netID]
+	}
+	if !hasMeta && netName != "" {
+		netMeta, hasMeta = byName[netName]
+	}
+
+	if hasMeta {
+		if netMeta.Driver != "" && netMeta.Driver != "bridge" {
+			return ""
+		}
+		if custom := strings.TrimSpace(netMeta.Options["com.docker.network.bridge.name"]); custom != "" {
+			return custom
+		}
+		if netMeta.Name == "bridge" {
+			return "docker0"
+		}
+		if len(netMeta.ID) >= 12 {
+			return "br-" + netMeta.ID[:12]
+		}
+	}
+
+	if netName == "bridge" {
+		return "docker0"
+	}
+	if len(netID) >= 12 {
+		return "br-" + netID[:12]
+	}
+	return ""
+}
+
+func readHostSysClassNet(sysClassNet string) (nameByIndex map[uint32]string, masterByName map[string]string) {
+	nameByIndex = make(map[uint32]string)
+	masterByName = make(map[string]string)
+
+	entries, err := os.ReadDir(sysClassNet)
+	if err != nil {
+		return nameByIndex, masterByName
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if raw, err := os.ReadFile(filepath.Join(sysClassNet, name, "ifindex")); err == nil {
+			if idx, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 32); parseErr == nil && idx > 0 {
+				nameByIndex[uint32(idx)] = name
+			}
+		}
+		if target, err := os.Readlink(filepath.Join(sysClassNet, name, "master")); err == nil && target != "" {
+			masterByName[name] = filepath.Base(target)
+		}
+	}
+	return nameByIndex, masterByName
 }
 
 func (r *Resolver) inspectContainer(ctx context.Context, containerID string) (containerInspectResult, error) {
@@ -249,33 +611,38 @@ func (r *Resolver) inspectContainer(ctx context.Context, containerID string) (co
 		return containerInspectResult{}, err
 	}
 
+	networks := make(map[string]string, len(inspect.NetworkSettings.Networks))
+	for netName, netCfg := range inspect.NetworkSettings.Networks {
+		networks[netName] = netCfg.NetworkID
+	}
+
 	return containerInspectResult{
 		Pid:         inspect.State.Pid,
 		NetworkMode: inspect.HostConfig.NetworkMode,
+		Networks:    networks,
 	}, nil
 }
 
-func readCgroupPath(pid int) (string, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+func readCgroupPath(procRoot string, pid int) (string, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, fmt.Sprintf("%d", pid), "cgroup"))
 	if err != nil {
 		return "", err
 	}
 
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
+	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "0::") {
-			return strings.TrimPrefix(line, "0::"), nil
+			return strings.TrimSpace(strings.TrimPrefix(line, "0::")), nil
 		}
 	}
 
-	return "", fmt.Errorf("cgroup v2 entry not found")
+	return "", fmt.Errorf("cgroup v2 entry not found for pid %d", pid)
 }
 
-func cgroupFullPath(cgroupPath string) string {
-	return filepath.Join("/sys/fs/cgroup", cgroupPath)
+func readNetNSInode(path string) (uint64, error) {
+	return inodeFromPath(path)
 }
 
-func cgroupIDFromFullPath(fullPath string) (uint64, error) {
+func inodeFromPath(fullPath string) (uint64, error) {
 	info, err := os.Stat(fullPath)
 	if err != nil {
 		return 0, err

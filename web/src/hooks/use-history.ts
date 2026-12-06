@@ -1,70 +1,89 @@
 import { useEffect, useRef, useState } from "react"
 
-import type { Snapshot } from "@/types/connection"
+import type { HistoryPoint } from "@/types/connection"
 
-export const useHistory = (range: string) => {
-  const [snapshots, setSnapshots] = useState<Snapshot[]>([])
+export const useHistory = (range: string, paused = false) => {
+  const [points, setPoints] = useState<HistoryPoint[]>([])
+  const [loadedRange, setLoadedRange] = useState<string | null>(null)
   const etagRef = useRef<string | null>(null)
+  const prevRangeRef = useRef<string>(range)
 
   useEffect(() => {
+    // Reset ETag when range changes so the first fetch always gets fresh data.
+    if (prevRangeRef.current !== range) {
+      prevRangeRef.current = range
+      etagRef.current = null
+    }
+
+    if (paused) {
+      return () => undefined
+    }
+
     let active = true
     let currentController: AbortController | null = null
 
-    // Reset ETag when range changes so the first fetch always gets fresh data.
-    etagRef.current = null
-
     const load = async () => {
-      try {
-        currentController?.abort()
-        const controller = new AbortController()
-        currentController = controller
+      if (document.hidden) return
 
+      currentController?.abort()
+      const controller = new AbortController()
+      currentController = controller
+
+      try {
         const headers: Record<string, string> = {}
         if (etagRef.current) {
           headers["If-None-Match"] = etagRef.current
         }
 
-        const response = await fetch(`/api/history?range=${range}`, {
+        const response = await fetch(`/api/history?range=${encodeURIComponent(range)}`, {
           signal: controller.signal,
           headers,
         })
 
-        if (!active) return
+        if (!active || currentController !== controller) return
 
-        // 304 Not Modified — data hasn't changed, keep current snapshots.
         if (response.status === 304) {
+          setLoadedRange(range)
           return
         }
 
         if (!response.ok) {
+          setLoadedRange(range)
           return
         }
 
-        // Store the ETag for conditional requests.
         const etag = response.headers.get("ETag")
         if (etag) {
           etagRef.current = etag
         }
 
-        const payload = (await response.json()) as Snapshot[] | null
-        if (active) {
-          setSnapshots(payload ?? [])
+        const payload = (await response.json()) as HistoryPoint[] | null
+        if (active && currentController === controller) {
+          setPoints(payload ?? [])
+          setLoadedRange(range)
         }
       } catch {
         // Ignore aborted or failed requests.
       }
     }
 
-    load()
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void load()
+      }
+    }
 
+    void load()
     const interval = window.setInterval(load, 30000)
+    document.addEventListener("visibilitychange", onVisibilityChange)
 
     return () => {
       active = false
       window.clearInterval(interval)
+      document.removeEventListener("visibilitychange", onVisibilityChange)
       currentController?.abort()
     }
-  }, [range])
+  }, [range, paused])
 
-  return { snapshots }
+  return { points, loading: loadedRange !== range }
 }

@@ -1,117 +1,281 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { flushSync } from "react-dom"
+import { Activity, Moon, Sun, Wifi, WifiOff } from "lucide-react"
 
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Toggle } from "@/components/ui/toggle"
 import { cn } from "@/lib/utils"
+import { subscribeColorSchemeSync, toggleColorScheme } from "@/lib/theme"
+import { ensureCopyCommandHandler } from "@/lib/top-layer"
 import { useWebSocket } from "@/hooks/use-websocket"
-import { ConnectionsView } from "@/components/connections/connections-view"
+import { ConnectionsView, type ConnectionsPreset } from "@/components/connections/connections-view"
 import { ContainersView } from "@/components/containers/containers-view"
 import { DashboardView } from "@/components/dashboard/dashboard-view"
 
+const NAV_ITEMS = [
+  {
+    id: "dashboard",
+    label: "Overview",
+    title: "Network Overview",
+    description: "Real-time throughput, protocol distribution, and top talkers.",
+  },
+  {
+    id: "connections",
+    label: "Connections",
+    title: "Active Connections",
+    description: "Filterable live flows enriched with passive DNS and container labels.",
+  },
+  {
+    id: "containers",
+    label: "Containers",
+    title: "Containers",
+    description: "Per-container traffic totals and top remote peers.",
+  },
+] as const
+
+type TabId = (typeof NAV_ITEMS)[number]["id"]
+
 const App = () => {
   const [range, setRange] = useState("24h")
-  const [activeTab, setActiveTab] = useState("dashboard")
-  const [selectedContainer, setSelectedContainer] = useState<string | null>(null)
-  const [theme, setTheme] = useState<"dark" | "light">("dark")
+  const [activeTab, setActiveTab] = useState<TabId>("dashboard")
+  const [connectionsPreset, setConnectionsPreset] = useState<ConnectionsPreset | null>(null)
+  const navTokenRef = useRef(0)
+  const headingRef = useRef<HTMLHeadingElement | null>(null)
 
   const { summary, connected } = useWebSocket()
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark")
-  }, [theme])
-
-  const handleContainerSelect = useCallback((id: string) => {
-    setSelectedContainer(id)
-    setActiveTab("connections")
+    ensureCopyCommandHandler()
+    return subscribeColorSchemeSync()
   }, [])
+
+  // Primitive string keys prevent 1 Hz WebSocket updates from triggering
+  // unnecessary re-renders in ConnectionsView when dropdown options are unchanged.
+  const interfaceKey = summary?.perInterface
+    ? Object.keys(summary.perInterface).sort().join("\0")
+    : ""
+
+  const interfaces = useMemo(
+    () => (interfaceKey ? interfaceKey.split("\0") : []),
+    [interfaceKey]
+  )
+
+  const containerKey = (() => {
+    const entries = new Map<string, string>()
+    if (summary?.perContainer) {
+      for (const [key, container] of Object.entries(summary.perContainer)) {
+        const id = container.id || key
+        const label = container.name || (id === "host" ? "Host" : id)
+        entries.set(id, label)
+      }
+    }
+    if (!entries.has("host")) {
+      entries.set("host", "Host")
+    }
+    return Array.from(entries.entries())
+      .sort(([aId, aName], [bId, bName]) => {
+        if (aId === "host") return -1
+        if (bId === "host") return 1
+        return aName.localeCompare(bName)
+      })
+      .map(([id, name]) => `${id}\x1f${name}`)
+      .join("\0")
+  })()
+
+  const containers = useMemo<[string, string][]>(
+    () =>
+      containerKey
+        ? containerKey.split("\0").map((pair) => {
+            const sep = pair.indexOf("\x1f")
+            return [pair.slice(0, sep), pair.slice(sep + 1)] as [string, string]
+          })
+        : [["host", "Host"]],
+    [containerKey]
+  )
+
+  // Wrap SPA tab switches in View Transitions API (with progressive fallback + focus routing).
+  const navigateToTab = useCallback(
+    (nextTab: TabId, preset: Omit<ConnectionsPreset, "token"> | null = null) => {
+      const nextPreset = preset ? { ...preset, token: ++navTokenRef.current } : null
+      const applyUpdate = () => {
+        setConnectionsPreset(nextPreset)
+        setActiveTab(nextTab)
+      }
+
+      const focusHeading = () => {
+        headingRef.current?.focus({ preventScroll: true })
+      }
+
+      const doc = document as Document & {
+        startViewTransition?: (cb: () => void) => { finished: Promise<void> }
+      }
+
+      if (typeof doc.startViewTransition !== "function") {
+        applyUpdate()
+        window.requestAnimationFrame(focusHeading)
+        return
+      }
+
+      const transition = doc.startViewTransition(() => {
+        flushSync(applyUpdate)
+      })
+      void transition.finished.finally(focusHeading)
+    },
+    []
+  )
+
+  const handleTabSelect = useCallback(
+    (tabId: TabId) => {
+      if (tabId === activeTab && connectionsPreset === null) return
+      navigateToTab(tabId, null)
+    },
+    [activeTab, connectionsPreset, navigateToTab]
+  )
+
+  const handleContainerSelect = useCallback(
+    (id: string) => {
+      navigateToTab("connections", { container: id, iface: "all", search: "" })
+    },
+    [navigateToTab]
+  )
+
+  const handleInterfaceSelect = useCallback(
+    (iface: string) => {
+      navigateToTab("connections", { container: "all", iface, search: "" })
+    },
+    [navigateToTab]
+  )
+
+  const handleTalkerSelect = useCallback(
+    (addr: string) => {
+      navigateToTab("connections", { container: "all", iface: "all", search: addr })
+    },
+    [navigateToTab]
+  )
 
   const handleRangeChange = useCallback((value: string) => {
     setRange(value)
   }, [])
 
-  const navItems = [
-    {
-      id: "dashboard",
-      label: "Dashboard",
-      description: "Traffic insights and system summaries.",
-    },
-    {
-      id: "connections",
-      label: "Connections",
-      description: "Live flows and detailed connection data.",
-    },
-    {
-      id: "containers",
-      label: "Containers",
-      description: "Container activity and top destinations.",
-    },
-  ]
+  const handleThemeToggle = useCallback(() => {
+    toggleColorScheme()
+  }, [])
 
-  const activeNav = navItems.find((item) => item.id === activeTab) ?? navItems[0]
+  const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0]
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <div className="grid min-h-screen lg:grid-cols-[240px_1fr]">
-        <aside className="hidden border-r bg-muted/40 lg:block">
-          <div className="flex h-14 items-center border-b px-6 text-sm font-semibold">
-            Home Network Tracker
+    <div className="min-h-dvh bg-background text-foreground flex flex-col">
+      <header className="app-header">
+        <div className="mx-auto flex min-h-14 max-w-7xl flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-2 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <span
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-border bg-card text-[var(--accent-brand)]"
+              aria-hidden="true"
+            >
+              <Activity className="h-4 w-4" />
+            </span>
+            <span className="text-sm font-semibold tracking-tight text-foreground">
+              Home Network Tracker
+            </span>
           </div>
-          <nav className="space-y-1 p-4">
-            {navItems.map((item) => (
-              <Button
-                key={item.id}
-                variant={activeTab === item.id ? "secondary" : "ghost"}
-                className="w-full justify-start"
-                onClick={() => setActiveTab(item.id)}
-              >
-                {item.label}
-              </Button>
-            ))}
+
+          <nav aria-label="Primary" className="order-3 w-full sm:order-2 sm:w-auto">
+            <ul className="nav-tabs">
+              {NAV_ITEMS.map((item) => {
+                const isActive = activeTab === item.id
+                return (
+                  <li key={item.id} className="nav-tab-item" data-active={isActive ? "true" : "false"}>
+                    <button
+                      type="button"
+                      aria-current={isActive ? "page" : undefined}
+                      onClick={() => handleTabSelect(item.id)}
+                      className={cn(
+                        "pressable min-h-9 rounded-md px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer",
+                        isActive
+                          ? "text-foreground"
+                          : "text-muted-foreground hover:text-foreground hover:bg-accent/60"
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
           </nav>
-        </aside>
-        <div className="flex min-w-0 flex-col">
-          <header className="flex h-14 items-center gap-4 border-b bg-background px-6">
-            <div className="text-sm font-semibold">{activeNav.label}</div>
-            <div className="ml-auto flex items-center gap-2">
-              <Badge variant={connected ? "default" : "secondary"} className={connected ? "animate-pulse" : ""}>
-                {connected ? "ws connected" : "ws disconnected"}
-              </Badge>
-              <Toggle pressed={theme === "dark"} onPressedChange={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))} aria-label="Toggle theme">
-                {theme === "dark" ? "Dark" : "Light"}
-              </Toggle>
+
+          <div className="order-2 flex items-center gap-2 sm:order-3">
+            <div
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium"
+              style={
+                connected
+                  ? {
+                      color: "var(--status-live)",
+                      backgroundColor: "var(--status-live-bg)",
+                      borderColor: "transparent",
+                    }
+                  : undefined
+              }
+            >
+              {connected ? (
+                <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+              )}
+              <span>{connected ? "Live" : "Offline"}</span>
             </div>
-          </header>
-          <main className="flex-1 space-y-6 p-6">
-            <div className="flex flex-col gap-2">
-              <h1 className="text-2xl font-semibold">{activeNav.label}</h1>
-              <p className="text-sm text-muted-foreground">{activeNav.description}</p>
-            </div>
-            <div className="flex flex-wrap gap-2 lg:hidden">
-              {navItems.map((item) => (
-                <Button
-                  key={item.id}
-                  variant={activeTab === item.id ? "secondary" : "ghost"}
-                  size="sm"
-                  onClick={() => setActiveTab(item.id)}
-                  className={cn("justify-start", activeTab === item.id && "shadow-sm")}
-                >
-                  {item.label}
-                </Button>
-              ))}
-            </div>
-            {activeTab === "dashboard" ? (
-              <DashboardView summary={summary} range={range} onRangeChange={handleRangeChange} />
-            ) : null}
-            {activeTab === "connections" ? (
-              <ConnectionsView summary={summary} selectedContainer={selectedContainer} />
-            ) : null}
-            {activeTab === "containers" ? (
-              <ContainersView summary={summary} onSelectContainer={handleContainerSelect} />
-            ) : null}
-          </main>
+
+            <button
+              type="button"
+              onClick={handleThemeToggle}
+              className="theme-toggle pressable inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg border border-border bg-card px-2 py-1.5 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+            >
+              <span className="icon-to-light items-center gap-1.5">
+                <Sun className="h-4 w-4" aria-hidden="true" />
+                <span className="sr-only">Switch to light theme</span>
+              </span>
+              <span className="icon-to-dark items-center gap-1.5">
+                <Moon className="h-4 w-4" aria-hidden="true" />
+                <span className="sr-only">Switch to dark theme</span>
+              </span>
+            </button>
+          </div>
         </div>
-      </div>
+      </header>
+
+      <main className="view-stage mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-6">
+        <div className="flex flex-col gap-1">
+          <h1
+            ref={headingRef}
+            tabIndex={-1}
+            className="text-xl font-semibold tracking-tight text-foreground outline-none"
+          >
+            {activeNav.title}
+          </h1>
+          <p className="text-sm text-muted-foreground">{activeNav.description}</p>
+        </div>
+
+        {activeTab === "dashboard" ? (
+          <DashboardView
+            summary={summary}
+            range={range}
+            onRangeChange={handleRangeChange}
+            onSelectContainer={handleContainerSelect}
+            onSelectInterface={handleInterfaceSelect}
+            onSelectTalker={handleTalkerSelect}
+          />
+        ) : null}
+        {activeTab === "connections" ? (
+          <ConnectionsView
+            interfaces={interfaces}
+            containers={containers}
+            preset={connectionsPreset}
+          />
+        ) : null}
+        {activeTab === "containers" ? (
+          <ContainersView summary={summary} onSelectContainer={handleContainerSelect} />
+        ) : null}
+      </main>
     </div>
   )
 }

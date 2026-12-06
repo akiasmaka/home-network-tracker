@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/signal"
-	"sort"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,23 +20,345 @@ import (
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/history"
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/network"
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/output"
+	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/resolver"
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/tracker"
 	bpf "github.com/aquasecurity/libbpfgo"
 	"go.uber.org/zap"
 )
 
-func checkIfErrorAndExit(err error) {
+type hostVethInfo struct {
+	IfIndex uint32
+	IfName  string
+}
+
+// ifaceResolver caches host network interfaces and unique host veth peer mappings,
+// refreshing periodically so dynamically created Docker bridges/veths are discovered
+// without misattributing container-local interface indexes to host bridges.
+type ifaceResolver struct {
+	mu          sync.RWMutex
+	hostNames   map[uint32]string
+	vethByPeer  map[uint32]hostVethInfo
+	vethLookup  func(netNSInode uint64, containerIfIndex uint32) (containermeta.HostVethInfo, bool)
+	lastRefresh time.Time
+	sysClassNet string
+	refreshMin  time.Duration
+}
+
+func newIfaceResolver(containers *containermeta.Resolver) *ifaceResolver {
+	r := &ifaceResolver{
+		hostNames:   make(map[uint32]string),
+		vethByPeer:  make(map[uint32]hostVethInfo),
+		sysClassNet: "/sys/class/net",
+		refreshMin:  5 * time.Second,
+	}
+	if containers != nil {
+		r.vethLookup = containers.LookupHostVeth
+	}
+	r.refresh()
+	return r
+}
+
+func (r *ifaceResolver) refresh() {
+	ifaces, err := net.Interfaces()
 	if err != nil {
-		panic(err)
+		return
+	}
+
+	hostNames := make(map[uint32]string, len(ifaces))
+	for _, iface := range ifaces {
+		hostNames[uint32(iface.Index)] = iface.Name
+	}
+
+	// Map container-side peer ifindex (iflink) -> host veth interface, only when unique.
+	peerCounts := make(map[uint32]int)
+	peerCandidates := make(map[uint32]hostVethInfo)
+	if entries, err := os.ReadDir(r.sysClassNet); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			ifindex, err := readUint32File(filepath.Join(r.sysClassNet, name, "ifindex"))
+			if err != nil || ifindex == 0 {
+				continue
+			}
+			iflink, err := readUint32File(filepath.Join(r.sysClassNet, name, "iflink"))
+			if err != nil || iflink == 0 || iflink == ifindex {
+				continue
+			}
+			peerCounts[iflink]++
+			peerCandidates[iflink] = hostVethInfo{IfIndex: ifindex, IfName: name}
+		}
+	}
+
+	vethByPeer := make(map[uint32]hostVethInfo)
+	for peerIdx, info := range peerCandidates {
+		if peerCounts[peerIdx] == 1 {
+			vethByPeer[peerIdx] = info
+		}
+	}
+
+	r.mu.Lock()
+	r.hostNames = hostNames
+	r.vethByPeer = vethByPeer
+	r.lastRefresh = time.Now()
+	r.mu.Unlock()
+}
+
+func (r *ifaceResolver) maybeRefresh() {
+	r.mu.RLock()
+	stale := time.Since(r.lastRefresh) >= r.refreshMin
+	r.mu.RUnlock()
+	if stale {
+		r.refresh()
 	}
 }
 
+// Resolve maps a kernel skb->ifindex to (resolvedIfIndex, resolvedIfName).
+// For packets originating inside an isolated container netns, it NEVER falls back to
+// host interface names (preventing collisions like container wg0 ifindex=4 -> host br-xxx).
+func (r *ifaceResolver) Resolve(rawIfIndex uint32, container *containermeta.ContainerInfo) (uint32, string) {
+	if rawIfIndex == 0 {
+		return 0, ""
+	}
+
+	if container == nil || container.HostNetNS {
+		r.mu.RLock()
+		name := r.hostNames[rawIfIndex]
+		r.mu.RUnlock()
+		if name == "" {
+			r.maybeRefresh()
+			r.mu.RLock()
+			name = r.hostNames[rawIfIndex]
+			r.mu.RUnlock()
+		}
+		return rawIfIndex, name
+	}
+
+	// Container has an isolated network namespace.
+	// Prefer exact per-netns peer mapping (handles modern kernels where every container's
+	// eth0 shares ifindex=2), falling back to unique host iflink matching when unavailable.
+	if container.NetNSInode != 0 && r.vethLookup != nil {
+		if veth, ok := r.vethLookup(container.NetNSInode, rawIfIndex); ok {
+			return veth.IfIndex, veth.IfName
+		}
+	}
+
+	r.mu.RLock()
+	veth, ok := r.vethByPeer[rawIfIndex]
+	r.mu.RUnlock()
+	if !ok {
+		r.maybeRefresh()
+		r.mu.RLock()
+		veth, ok = r.vethByPeer[rawIfIndex]
+		r.mu.RUnlock()
+	}
+	if ok {
+		return veth.IfIndex, veth.IfName
+	}
+
+	// Unmapped container-internal interface (e.g. wg0/tun0 inside VPN container).
+	return rawIfIndex, fmt.Sprintf("container-if%d", rawIfIndex)
+}
+
+func readUint32File(path string) (uint32, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(v), nil
+}
+
+type mapDrainer struct {
+	useFallbackDelete bool
+}
+
+func (d *mapDrainer) drain(
+	m *bpf.BPFMap,
+	connType int,
+	ct *tracker.ConnectionTracker,
+	ifaces *ifaceResolver,
+	l *zap.Logger,
+) {
+	if m == nil {
+		return
+	}
+
+	// Pass 1: collect keys without mutating the map (deleting mid-iteration resets bpf_map_get_next_key).
+	it := m.Iterator()
+	var keys [][]byte
+	for it.Next() {
+		raw := it.Key()
+		kCopy := make([]byte, len(raw))
+		copy(kCopy, raw)
+		keys = append(keys, kCopy)
+	}
+	if err := it.Err(); err != nil {
+		l.Warn("BPF map iteration error", zap.Int("ipVersion", connType), zap.Error(err))
+	}
+
+	// Pass 2: lookup-and-delete each key, aggregate per-CPU stats, and store non-blockingly.
+	for _, k := range keys {
+		if len(k) == 0 {
+			continue
+		}
+		kPtr := unsafe.Pointer(&k[0])
+
+		var valBytes []byte
+		var err error
+		if !d.useFallbackDelete {
+			valBytes, err = m.GetValueAndDeleteKey(kPtr)
+			if err != nil && isLookupAndDeleteUnsupported(err) {
+				d.useFallbackDelete = true
+				valBytes, err = m.GetValue(kPtr)
+				if err == nil {
+					_ = m.DeleteKey(kPtr)
+				}
+			}
+		} else {
+			valBytes, err = m.GetValue(kPtr)
+			if err == nil {
+				_ = m.DeleteKey(kPtr)
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, syscall.ENOENT) {
+				l.Debug("Failed to read BPF map entry", zap.Int("ipVersion", connType), zap.Error(err))
+			}
+			continue
+		}
+
+		stats, err := tracker.ParseConnectionStats(valBytes)
+		if err != nil {
+			l.Error("Failed to parse connection stats", zap.Int("ipVersion", connType), zap.Error(err))
+			continue
+		}
+		if stats.Packets == 0 && stats.Bytes == 0 {
+			continue
+		}
+
+		normalizedKey, err := network.NormalizeKernelKey(k, connType)
+		if err != nil {
+			l.Error("Failed to normalize BPF key", zap.Int("ipVersion", connType), zap.Error(err))
+			continue
+		}
+
+		switch connType {
+		case network.IPV4:
+			kData, err := network.ParseIPv4Key(k)
+			if err != nil {
+				l.Debug("Failed to parse IPv4 key", zap.Error(err))
+				continue
+			}
+			containerInfo := ct.ResolveContainer(kData.CgroupID)
+			resolvedIdx, resolvedName := ifaces.Resolve(kData.IfIndex, containerInfo)
+			if resolvedIdx != kData.IfIndex {
+				_ = network.SetIfIndexInKey(&normalizedKey, network.IPV4, resolvedIdx)
+			}
+
+			ct.Store(normalizedKey, tracker.Connection{
+				ConnectionStats: stats,
+				Saddr:           network.IntToIPv4(kData.Saddr).String(),
+				Daddr:           network.IntToIPv4(kData.Daddr).String(),
+				IfIndex:         resolvedIdx,
+				IfName:          resolvedName,
+				CgroupID:        kData.CgroupID,
+				Direction:       kData.Direction,
+				Proto:           kData.Proto,
+				Container:       containerInfo,
+				Type:            network.IPV4,
+			})
+
+		case network.IPV6:
+			kData, err := network.ParseIPv6Key(k)
+			if err != nil {
+				l.Debug("Failed to parse IPv6 key", zap.Error(err))
+				continue
+			}
+			containerInfo := ct.ResolveContainer(kData.CgroupID)
+			resolvedIdx, resolvedName := ifaces.Resolve(kData.IfIndex, containerInfo)
+			if resolvedIdx != kData.IfIndex {
+				_ = network.SetIfIndexInKey(&normalizedKey, network.IPV6, resolvedIdx)
+			}
+
+			ct.Store(normalizedKey, tracker.Connection{
+				ConnectionStats: stats,
+				Saddr:           net.IP(kData.Saddr.Addr[:]).String(),
+				Daddr:           net.IP(kData.Daddr.Addr[:]).String(),
+				IfIndex:         resolvedIdx,
+				IfName:          resolvedName,
+				CgroupID:        kData.CgroupID,
+				Direction:       kData.Direction,
+				Proto:           kData.Proto,
+				Container:       containerInfo,
+				Type:            network.IPV6,
+			})
+		}
+	}
+}
+
+func isLookupAndDeleteUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EINVAL)
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(v)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func envDurationOrDefault(key string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(v)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func parseAllowedOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func run() int {
-	config := zap.NewDevelopmentConfig()
-	config.Level = zap.NewAtomicLevelAt(zap.InfoLevel)
-	config.DisableStacktrace = true
-	l, err := config.Build()
-	checkIfErrorAndExit(err)
+	logCfg := zap.NewDevelopmentConfig()
+	logCfg.Level = zap.NewAtomicLevelAt(zap.InfoLevel)
+	logCfg.DisableStacktrace = true
+	l, err := logCfg.Build()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
+		return 1
+	}
+	defer func() { _ = l.Sync() }()
 
 	bpf.SetLoggerCbs(bpf.Callbacks{
 		Log: func(level int, msg string) {
@@ -49,362 +373,202 @@ func run() int {
 		},
 	})
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	done := make(chan bool, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
-	xpdRunner, err := probeRunner.NewRunner("build/xdp.bpf.o")
-	checkIfErrorAndExit(err)
+	trackerBpfPath := envOrDefault("BPF_TRACKER_PATH", "build/cgroup_tracker.bpf.o")
+	dnsBpfPath := envOrDefault("BPF_DNS_PATH", "build/dns_sniffer.bpf.o")
+	historyPath := envOrDefault("HISTORY_PATH", "/history/history.db")
+	cgroupRoot := envOrDefault("CGROUP_ROOT", "/sys/fs/cgroup")
+	webDir := envOrDefault("WEB_DIR", "web/dist")
+	listenAddr := os.Getenv("LISTEN_ADDR")
+	listenPort := envIntOrDefault("PORT", 5000)
+	maxConns := envIntOrDefault("MAX_CONNECTIONS", tracker.DefaultMaxEntries)
+	connTTL := envDurationOrDefault("CONNECTION_TTL", tracker.DefaultExpirationDuration)
+	allowedOrigins := parseAllowedOrigins(os.Getenv("ALLOWED_ORIGINS"))
 
-	var cleanupOnce sync.Once
-	cleanup := func() {
-		cleanupOnce.Do(func() {
-			xpdRunner.Close()
-		})
+	if _, err := os.Stat(cgroupRoot); err != nil {
+		l.Error("Cgroup v2 root path unavailable", zap.String("path", cgroupRoot), zap.Error(err))
+		return 1
 	}
 
-	go func() {
-		sig := <-sigs
-		fmt.Println()
-		fmt.Println(sig)
-		cleanup()
-		done <- true
-		cancel()
-	}()
+	runner, err := probeRunner.NewRunner(trackerBpfPath)
+	if err != nil {
+		l.Error("Failed to load BPF tracker object", zap.String("path", trackerBpfPath), zap.Error(err))
+		return 1
+	}
+	// Close BPF runner LAST after all map readers have stopped (LIFO defer order).
+	defer runner.Close()
 
-	mV4, err := xpdRunner.GetMap("ipv4_connection_tracker")
-	checkIfErrorAndExit(err)
-
-	mV6, err := xpdRunner.GetMap("ipv6_connection_tracker")
-	checkIfErrorAndExit(err)
-
-	ifaces, err := discoverInterfaces()
-	checkIfErrorAndExit(err)
-	if len(ifaces) == 0 {
-		checkIfErrorAndExit(fmt.Errorf("no eligible interfaces found"))
+	mV4, err := runner.GetMap("ipv4_connection_tracker")
+	if err != nil {
+		l.Error("Failed to get IPv4 BPF map", zap.Error(err))
+		return 1
+	}
+	mV6, err := runner.GetMap("ipv6_connection_tracker")
+	if err != nil {
+		l.Error("Failed to get IPv6 BPF map", zap.Error(err))
+		return 1
 	}
 
-	ifaceNames := buildInterfaceNameMap(ifaces)
-	ifaceNameList := buildInterfaceNameList(ifaces)
-	dnsBpfPath := "build/dns_sniffer.bpf.o"
-	ct := tracker.NewConnectionTracker(ctx, 72*time.Hour, 1*time.Hour, mV4, mV6, ifaceNameList, dnsBpfPath, l)
-
-	historyPath := os.Getenv("HISTORY_PATH")
-	if historyPath == "" {
-		historyPath = "/history/history.db"
+	if err := runner.LoadProgram("cgroup_count_ingress"); err != nil {
+		l.Error("Failed to load ingress BPF program", zap.Error(err))
+		return 1
 	}
+	if err := runner.LoadProgram("cgroup_count_egress"); err != nil {
+		l.Error("Failed to load egress BPF program", zap.Error(err))
+		return 1
+	}
+
+	// Attach once to root cgroup v2 so all host and container cgroups (including
+	// future containers) are tracked immediately with zero per-container link leaks.
+	if err := runner.AttachCgroup("cgroup_count_ingress", cgroupRoot); err != nil {
+		l.Error("Failed to attach ingress cgroup program", zap.String("cgroupRoot", cgroupRoot), zap.Error(err))
+		return 1
+	}
+	if err := runner.AttachCgroup("cgroup_count_egress", cgroupRoot); err != nil {
+		l.Error("Failed to attach egress cgroup program", zap.String("cgroupRoot", cgroupRoot), zap.Error(err))
+		return 1
+	}
+	l.Info("Attached cgroup_skb ingress/egress programs to root cgroup", zap.String("path", cgroupRoot))
+
+	ct := tracker.NewConnectionTracker(ctx, tracker.Config{
+		ExpirationDuration: connTTL,
+		CheckInterval:      tracker.DefaultCheckInterval,
+		MaxEntries:         maxConns,
+		DNSBpfPath:         dnsBpfPath,
+	}, l)
+	defer ct.Close()
+
 	historyStore, err := history.NewHistoryStore(historyPath, 7*24*time.Hour, 1*time.Second, l)
-	checkIfErrorAndExit(err)
-	defer historyStore.Close()
+	if err != nil {
+		l.Error("Failed to open history store", zap.String("path", historyPath), zap.Error(err))
+		return 1
+	}
+	defer func() {
+		if closeErr := historyStore.Close(); closeErr != nil {
+			l.Warn("Error closing history store", zap.Error(closeErr))
+		}
+	}()
+	historyStore.AttachTracker(ct)
 
-	// Seed tracker from persisted connections (preserving timestamps).
-	entries, keys, loadErr := historyStore.LoadConnections()
+	entries, keys, loadErr := historyStore.LoadConnections(connTTL)
 	if loadErr != nil {
-		l.Sugar().Warnf("Failed to load connections: %v", loadErr)
+		l.Warn("Failed to load persisted connections", zap.Error(loadErr))
 	} else if len(entries) > 0 {
-		ct.SeedEntries(entries, keys)
-		l.Sugar().Infof("Seeded %d connections from history database", len(entries))
+		seeded := ct.SeedEntries(entries, keys)
+		l.Info("Seeded non-expired connections from history database", zap.Int("count", seeded))
 	}
 
 	if err := historyStore.TakeSnapshot(ct); err != nil {
-		l.Sugar().Warnf("Failed to take initial snapshot: %v", err)
+		l.Warn("Failed to take initial snapshot", zap.Error(err))
 	}
 	historyStore.StartSnapshotTicker(ctx, ct)
 
-	err = xpdRunner.LoadProgram("cgroup_count_ingress")
-	checkIfErrorAndExit(err)
-	err = xpdRunner.LoadProgram("cgroup_count_egress")
-	checkIfErrorAndExit(err)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
-	if ct.ContainerResolver() == nil {
-		cgroupPath, err := cgroupRootPath()
-		checkIfErrorAndExit(err)
-		checkIfErrorAndExit(xpdRunner.AttachCgroup("cgroup_count_ingress", cgroupPath))
-		checkIfErrorAndExit(xpdRunner.AttachCgroup("cgroup_count_egress", cgroupPath))
-	} else {
-		go attachContainerPrograms(ctx, xpdRunner, ct.ContainerResolver(), l)
+	ifaces := newIfaceResolver(ct.ContainerResolver())
+	server := &output.Server{
+		Addr:           listenAddr,
+		Port:           listenPort,
+		Tracker:        ct,
+		History:        historyStore,
+		WebDir:         webDir,
+		AllowedOrigins: allowedOrigins,
+		Logger:         l,
 	}
-	defer cleanup()
 
-	innerRun(ctx, mV4, mV6, ct, historyStore, ifaceNames, done, l)
+	var wg sync.WaitGroup
+	serverErrCh := make(chan error, 1)
 
+	// Stream ingress DNS/mDNS responses from all host and container network namespaces
+	// (including 127.0.0.11 Docker DNS, 127.0.0.53 systemd-resolved, and VPN tunnels).
+	var dnsRingBuf *bpf.RingBuffer
+	dnsEventsCh := make(chan []byte, 1024)
+	if rb, rbErr := runner.InitRingBuf("dns_events", dnsEventsCh); rbErr != nil {
+		l.Warn("Cgroup DNS ring buffer unavailable; relying on AF_PACKET DNS sniffer", zap.Error(rbErr))
+	} else {
+		dnsRingBuf = rb
+		dnsRingBuf.Poll(100)
+		l.Info("Started multi-namespace cgroup DNS ring buffer consumer")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for raw := range dnsEventsCh {
+				if cgroupID, payload, isTCP, ok := resolver.ParseDNSEvent(raw); ok {
+					ct.Resolver().IngestDNSPayload(cgroupID, payload, isTCP)
+				}
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if srvErr := server.Run(runCtx); srvErr != nil {
+			serverErrCh <- srvErr
+			cancelRun()
+		}
+		close(serverErrCh)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pollLoop(runCtx, mV4, mV6, ct, ifaces, l)
+	}()
+
+	<-runCtx.Done()
+	l.Info("Shutdown signal received; draining workers cleanly")
+
+	// Close the BPF ring buffer first so its polling thread stops and closes dnsEventsCh.
+	if dnsRingBuf != nil {
+		dnsRingBuf.Close()
+	}
+
+	// Wait for HTTP server, DNS ring buffer consumer, and BPF map poll loop to finish
+	// BEFORE defers close historyStore, tracker, and BPF module (eliminates C use-after-free).
+	wg.Wait()
+
+	if srvErr := <-serverErrCh; srvErr != nil {
+		l.Error("HTTP server exited with error", zap.Error(srvErr))
+		return 1
+	}
+
+	l.Info("Shutdown complete")
 	return 0
 }
 
-func cgroupRootPath() (string, error) {
-	const path = "/sys/fs/cgroup"
-	if _, err := os.Stat(path); err != nil {
-		return "", err
-	}
-	return path, nil
-}
-
-func innerRun(ctx context.Context,
+func pollLoop(
+	ctx context.Context,
 	mV4 *bpf.BPFMap,
 	mV6 *bpf.BPFMap,
 	ct *tracker.ConnectionTracker,
-	historyStore *history.HistoryStore,
-	ifaceNames map[uint32]string,
-	done chan bool,
-	l *zap.Logger) {
+	ifaces *ifaceResolver,
+	l *zap.Logger,
+) {
+	pollTicker := time.NewTicker(1 * time.Second)
+	defer pollTicker.Stop()
 
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+	ifaceTicker := time.NewTicker(30 * time.Second)
+	defer ifaceTicker.Stop()
 
-	server := output.Server{Addr: "", Port: 5000, Tracker: ct, History: historyStore, Logger: l}
-	go server.Serve()
-
-	for {
-		select {
-		case <-done:
-			l.Debug("Exiting printMapData")
-			return
-		case <-ticker.C:
-			processIPv4Map(mV4, ct, ifaceNames, l)
-			processIPv6Map(mV6, ct, ifaceNames, l)
-		}
-	}
-}
-
-type cgroupAttacher interface {
-	AttachCgroup(programName, cgroupPath string) error
-}
-
-func attachContainerPrograms(ctx context.Context,
-	runner cgroupAttacher,
-	resolver *containermeta.Resolver,
-	l *zap.Logger) {
-	if resolver == nil || runner == nil {
-		return
-	}
-
-	attached := make(map[string]struct{})
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
+	var drainerV4, drainerV6 mapDrainer
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			resolver.RefreshIfStale(ctx, 5*time.Second)
-			for _, container := range resolver.Snapshot() {
-				if container.CgroupPath == "" {
-					l.Sugar().Warnf("Container %s (%s) has empty cgroup path, skipping", container.Name, container.ID)
-					continue
-				}
-				if _, ok := attached[container.CgroupPath]; ok {
-					continue
-				}
-				if err := runner.AttachCgroup("cgroup_count_ingress", container.CgroupPath); err != nil {
-					l.Sugar().Warnf("Failed to attach ingress cgroup program to container %s (path=%s): %v", container.Name, container.CgroupPath, err)
-					continue
-				}
-				if err := runner.AttachCgroup("cgroup_count_egress", container.CgroupPath); err != nil {
-					l.Sugar().Warnf("Failed to attach egress cgroup program to container %s (path=%s): %v", container.Name, container.CgroupPath, err)
-					continue
-				}
-				attached[container.CgroupPath] = struct{}{}
-				l.Sugar().Infof("Attached cgroup programs to container %s (%s)", container.Name, container.CgroupPath)
-			}
-		}
-	}
-}
-
-func processIPv4Map(m *bpf.BPFMap, ct *tracker.ConnectionTracker, ifaceNames map[uint32]string, l *zap.Logger) {
-	if m == nil {
-		return
-	}
-
-	i := m.Iterator()
-	keysToDelete := make([][64]byte, 0, 256)
-	for i.Next() {
-		k := i.Key()
-		kPtr := unsafe.Pointer(&k[0])
-		kData, err := network.ParseIPv4Key(k)
-		if err != nil {
-			l.Sugar().Info("Error parsing IPv4 key ", err)
-			continue
-		}
-
-		v, err := m.GetValue(kPtr)
-		if err != nil {
-			l.Sugar().Error("Error GetValue IPv4 key ", err)
-			continue
-		}
-
-		s, err := tracker.ParseConnectionStats(v)
-		if err != nil {
-			l.Sugar().Error("Error parseConnectionStats IPv4 ", err)
-			continue
-		}
-
-		var fullKey [64]byte
-		copy(fullKey[:], k)
-		normalizedKey, err := network.NormalizeKernelKey(k, network.IPV4)
-		if err != nil {
-			l.Sugar().Error("Error normalizing IPv4 key ", err)
-			continue
-		}
-		containerInfo := ct.ResolveContainer(kData.CgroupID)
-
-		// Zero unresolvable ifindex in key to prevent entry fragmentation
-		// from container-internal interfaces the host can't map.
-		ifName := ifaceNames[kData.IfIndex]
-		ifIndex := kData.IfIndex
-		if ifName == "" {
-			ifIndex = 0
-			binary.LittleEndian.PutUint32(normalizedKey[8:12], 0)
-		}
-
-		ct.Store(normalizedKey, tracker.Connection{
-			ConnectionStats: s,
-			Saddr:           network.IntToIPv4(kData.Saddr).String(),
-			Daddr:           network.IntToIPv4(kData.Daddr).String(),
-			IfIndex:         ifIndex,
-			IfName:          ifName,
-			CgroupID:        kData.CgroupID,
-			Direction:       kData.Direction,
-			Proto:           kData.Proto,
-			Container:       containerInfo,
-			Type:            network.IPV4,
-		})
-		keysToDelete = append(keysToDelete, fullKey)
-	}
-
-	for i := range keysToDelete {
-		key := keysToDelete[i]
-		if err := m.DeleteKey(unsafe.Pointer(&key[0])); err != nil {
-			l.Debug("Failed to delete IPv4 kernel map key", zap.Error(err))
-		}
-	}
-}
-
-func processIPv6Map(m *bpf.BPFMap, ct *tracker.ConnectionTracker, ifaceNames map[uint32]string, l *zap.Logger) {
-	if m == nil {
-		return
-	}
-
-	i := m.Iterator()
-	keysToDelete := make([][64]byte, 0, 256)
-	for i.Next() {
-		k := i.Key()
-		kPtr := unsafe.Pointer(&k[0])
-		kData, err := network.ParseIPv6Key(k)
-		if err != nil {
-			l.Sugar().Info("Error parsing IPv6 key ", err)
-			continue
-		}
-
-		v, err := m.GetValue(kPtr)
-		if err != nil {
-			l.Sugar().Error("Error GetValue IPv6 key ", err)
-			continue
-		}
-
-		s, err := tracker.ParseConnectionStats(v)
-		if err != nil {
-			l.Sugar().Error("Error parseConnectionStats IPv6 ", err)
-			continue
-		}
-
-		var fullKey [64]byte
-		copy(fullKey[:], k)
-		normalizedKey, err := network.NormalizeKernelKey(k, network.IPV6)
-		if err != nil {
-			l.Sugar().Error("Error normalizing IPv6 key ", err)
-			continue
-		}
-		containerInfo := ct.ResolveContainer(kData.CgroupID)
-
-		// Zero unresolvable ifindex in key to prevent entry fragmentation
-		// from container-internal interfaces the host can't map.
-		ifName := ifaceNames[kData.IfIndex]
-		ifIndex := kData.IfIndex
-		if ifName == "" {
-			ifIndex = 0
-			binary.LittleEndian.PutUint32(normalizedKey[32:36], 0)
-		}
-
-		ct.Store(normalizedKey, tracker.Connection{
-			ConnectionStats: s,
-			Saddr:           net.IP(kData.Saddr.Addr[:]).String(),
-			Daddr:           net.IP(kData.Daddr.Addr[:]).String(),
-			IfIndex:         ifIndex,
-			IfName:          ifName,
-			CgroupID:        kData.CgroupID,
-			Direction:       kData.Direction,
-			Proto:           kData.Proto,
-			Container:       containerInfo,
-			Type:            network.IPV6,
-		})
-		keysToDelete = append(keysToDelete, fullKey)
-	}
-
-	for i := range keysToDelete {
-		key := keysToDelete[i]
-		if err := m.DeleteKey(unsafe.Pointer(&key[0])); err != nil {
-			l.Debug("Failed to delete IPv6 kernel map key", zap.Error(err))
-		}
-	}
-}
-
-func listenToEvents(rb *bpf.RingBuffer, eventsChannel chan []byte, done chan bool) int {
-	rb.Poll(300)
-	defer rb.Stop()
-	for {
-		select {
-		case eventBytes := <-eventsChannel:
-			fmt.Println(eventBytes)
-		case <-done:
-			fmt.Println("Exit received")
-			return 0
+		case <-ifaceTicker.C:
+			ifaces.refresh()
+		case <-pollTicker.C:
+			drainerV4.drain(mV4, network.IPV4, ct, ifaces, l)
+			drainerV6.drain(mV6, network.IPV6, ct, ifaces, l)
 		}
 	}
 }
 
 func main() {
 	os.Exit(run())
-}
-
-func discoverInterfaces() ([]net.Interface, error) {
-	all, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-
-	ifaces := make([]net.Interface, 0, len(all))
-	for _, iface := range all {
-		if iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		if iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		ifaces = append(ifaces, iface)
-	}
-
-	sort.Slice(ifaces, func(i, j int) bool {
-		return ifaces[i].Index < ifaces[j].Index
-	})
-
-	return ifaces, nil
-}
-
-func buildInterfaceNameMap(ifaces []net.Interface) map[uint32]string {
-	mapping := make(map[uint32]string, len(ifaces))
-	for _, iface := range ifaces {
-		mapping[uint32(iface.Index)] = iface.Name
-	}
-	return mapping
-}
-
-func buildInterfaceNameList(ifaces []net.Interface) []string {
-	list := make([]string, 0, len(ifaces))
-	for _, iface := range ifaces {
-		list = append(list, iface.Name)
-	}
-	return list
 }

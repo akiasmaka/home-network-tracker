@@ -2,10 +2,14 @@ package output
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,25 +26,72 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	wsWriteTimeout    = 5 * time.Second
+	wsPongTimeout     = 70 * time.Second
+	wsPingPeriod      = 30 * time.Second
+	wsReadLimitBytes  = 4096
+	wsClientQueueSize = 4
+)
+
 type Server struct {
-	Addr    string `json:"addr"`
-	Port    int    `json:"port"`
-	Tracker *ct.ConnectionTracker
-	History *history.HistoryStore
-	WebDir  string
-	Logger  *zap.Logger
+	Addr           string
+	Port           int
+	Tracker        *ct.ConnectionTracker
+	History        *history.HistoryStore
+	WebDir         string
+	AllowedOrigins []string
+	Logger         *zap.Logger
 }
 
-func enableCors(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+func (s *Server) logger() *zap.Logger {
+	if s.Logger != nil {
+		return s.Logger
+	}
+	return zap.NewNop()
 }
 
-func withCors(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) isOriginAllowed(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+
+	if strings.EqualFold(parsed.Host, r.Host) {
+		return true
+	}
+
+	for _, allowed := range s.AllowedOrigins {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" {
+			continue
+		}
+		if allowed == "*" || strings.EqualFold(allowed, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) withCors(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		enableCors(w)
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		w.Header().Add("Vary", "Origin")
+		if origin != "" && s.isOriginAllowed(r) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
+		}
 		if r.Method == http.MethodOptions {
+			if origin != "" && !s.isOriginAllowed(r) {
+				http.Error(w, "Origin not allowed", http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -48,24 +99,127 @@ func withCors(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-type compressedResponseWriter struct {
-	http.ResponseWriter
-	writer io.Writer
-}
-
-func (w *compressedResponseWriter) Write(b []byte) (int, error) {
-	return w.writer.Write(b)
-}
-
+// selectEncoding parses Accept-Encoding honoring q=0 rejections, preferring br over gzip.
 func selectEncoding(acceptEncoding string) string {
-	acceptEncoding = strings.ToLower(acceptEncoding)
-	if strings.Contains(acceptEncoding, "br") {
+	var brQ, gzipQ float64
+	hasBr := false
+	hasGzip := false
+
+	for _, part := range strings.Split(acceptEncoding, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		segs := strings.Split(part, ";")
+		enc := strings.ToLower(strings.TrimSpace(segs[0]))
+		q := 1.0
+		for _, param := range segs[1:] {
+			param = strings.TrimSpace(param)
+			if strings.HasPrefix(strings.ToLower(param), "q=") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil {
+					q = parsed
+				}
+			}
+		}
+		switch enc {
+		case "br":
+			hasBr = true
+			brQ = q
+		case "gzip":
+			hasGzip = true
+			gzipQ = q
+		}
+	}
+
+	if hasBr && brQ > 0 && (!hasGzip || brQ >= gzipQ) {
 		return "br"
 	}
-	if strings.Contains(acceptEncoding, "gzip") {
+	if hasGzip && gzipQ > 0 {
 		return "gzip"
 	}
 	return ""
+}
+
+// lazyCompressedResponseWriter only sets Content-Encoding and allocates a compressor
+// when a compressible response body is actually written (never corrupting 204/304 responses).
+type lazyCompressedResponseWriter struct {
+	http.ResponseWriter
+	encoding    string
+	statusCode  int
+	wroteHeader bool
+	writer      io.WriteCloser
+}
+
+func (w *lazyCompressedResponseWriter) statusAllowsBody(code int) bool {
+	if code >= 100 && code < 200 {
+		return false
+	}
+	return code != http.StatusNoContent && code != http.StatusNotModified
+}
+
+func (w *lazyCompressedResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.statusCode = code
+	w.wroteHeader = true
+	if !w.statusAllowsBody(code) {
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *lazyCompressedResponseWriter) initWriter() error {
+	if w.writer != nil {
+		return nil
+	}
+	w.Header().Del("Content-Length")
+	w.Header().Set("Content-Encoding", w.encoding)
+	code := w.statusCode
+	if code == 0 {
+		code = http.StatusOK
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+
+	switch w.encoding {
+	case "br":
+		w.writer = brotli.NewWriterLevel(w.ResponseWriter, 2)
+	case "gzip":
+		gw, err := gzip.NewWriterLevel(w.ResponseWriter, gzip.BestSpeed)
+		if err != nil {
+			return err
+		}
+		w.writer = gw
+	default:
+		return fmt.Errorf("unsupported encoding %s", w.encoding)
+	}
+	return nil
+}
+
+func (w *lazyCompressedResponseWriter) Write(b []byte) (int, error) {
+	if w.wroteHeader && !w.statusAllowsBody(w.statusCode) {
+		return 0, http.ErrBodyNotAllowed
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if err := w.initWriter(); err != nil {
+		return 0, err
+	}
+	return w.writer.Write(b)
+}
+
+func (w *lazyCompressedResponseWriter) close() {
+	if w.writer != nil {
+		_ = w.writer.Close()
+		w.writer = nil
+		return
+	}
+	// If WriteHeader was called with a body-allowing code (e.g. 200/405/500)
+	// and nothing was written, flush the buffered header uncompressed.
+	if w.wroteHeader && w.statusAllowsBody(w.statusCode) {
+		w.ResponseWriter.WriteHeader(w.statusCode)
+	}
 }
 
 func withCompression(next http.HandlerFunc) http.HandlerFunc {
@@ -75,98 +229,223 @@ func withCompression(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		w.Header().Add("Vary", "Accept-Encoding")
 		encoding := selectEncoding(r.Header.Get("Accept-Encoding"))
 		if encoding == "" {
 			next(w, r)
 			return
 		}
 
-		w.Header().Set("Vary", "Accept-Encoding")
-		w.Header().Set("Content-Encoding", encoding)
-
-		var writer io.WriteCloser
-		switch encoding {
-		case "br":
-			writer = brotli.NewWriter(w)
-		case "gzip":
-			writer = gzip.NewWriter(w)
-		default:
-			next(w, r)
-			return
+		cw := &lazyCompressedResponseWriter{
+			ResponseWriter: w,
+			encoding:       encoding,
 		}
-		defer func() {
-			_ = writer.Close()
-		}()
-
-		next(&compressedResponseWriter{ResponseWriter: w, writer: writer}, r)
+		defer cw.close()
+		next(cw, r)
 	}
+}
+
+type wsClient struct {
+	conn *websocket.Conn
+	send chan *websocket.PreparedMessage
 }
 
 type wsHub struct {
 	mu      sync.Mutex
-	clients map[*websocket.Conn]bool
+	clients map[*wsClient]struct{}
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 func newHub() *wsHub {
-	return &wsHub{clients: make(map[*websocket.Conn]bool)}
+	return &wsHub{clients: make(map[*wsClient]struct{})}
 }
 
-func (h *wsHub) add(conn *websocket.Conn) {
+func (h *wsHub) add(conn *websocket.Conn) (*wsClient, bool) {
+	c := &wsClient{
+		conn: conn,
+		send: make(chan *websocket.PreparedMessage, wsClientQueueSize),
+	}
 	h.mu.Lock()
-	h.clients[conn] = true
+	if h.closed {
+		h.mu.Unlock()
+		_ = conn.Close()
+		return nil, false
+	}
+	h.clients[c] = struct{}{}
 	h.mu.Unlock()
+	return c, true
 }
 
-func (h *wsHub) remove(conn *websocket.Conn) {
+func (h *wsHub) remove(c *wsClient) {
 	h.mu.Lock()
-	delete(h.clients, conn)
+	if _, ok := h.clients[c]; ok {
+		delete(h.clients, c)
+		close(c.send)
+	}
 	h.mu.Unlock()
-	_ = conn.Close()
+	_ = c.conn.Close()
 }
 
+func (h *wsHub) clientCount() int {
+	h.mu.Lock()
+	n := len(h.clients)
+	h.mu.Unlock()
+	return n
+}
+
+// broadcast enqueues msg without ever blocking on slow network I/O under h.mu.
 func (h *wsHub) broadcast(msg *websocket.PreparedMessage) {
 	h.mu.Lock()
-	for conn := range h.clients {
-		if err := conn.WritePreparedMessage(msg); err != nil {
-			delete(h.clients, conn)
-			_ = conn.Close()
+	var slow []*wsClient
+	for c := range h.clients {
+		select {
+		case c.send <- msg:
+		default:
+			// Client is stalled; drop it so it cannot pile up memory or stall others.
+			delete(h.clients, c)
+			close(c.send)
+			slow = append(slow, c)
 		}
 	}
 	h.mu.Unlock()
+
+	for _, c := range slow {
+		_ = c.conn.Close()
+	}
 }
 
-func (h *wsHub) broadcastLoop(ct *ct.ConnectionTracker) {
+func (h *wsHub) closeAll() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	conns := make([]*websocket.Conn, 0, len(h.clients))
+	for c := range h.clients {
+		delete(h.clients, c)
+		close(c.send)
+		conns = append(conns, c.conn)
+	}
+	h.mu.Unlock()
+
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	h.wg.Wait()
+}
+
+func (h *wsHub) runClientPumps(c *wsClient, initial *websocket.PreparedMessage) {
+	if initial != nil {
+		select {
+		case c.send <- initial:
+		default:
+		}
+	}
+
+	h.wg.Add(2)
+	// Writer pump
+	go func() {
+		defer h.wg.Done()
+		defer h.remove(c)
+		pingTicker := time.NewTicker(wsPingPeriod)
+		defer pingTicker.Stop()
+
+		for {
+			select {
+			case msg, ok := <-c.send:
+				if !ok {
+					_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+					_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+					return
+				}
+				_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+				if err := c.conn.WritePreparedMessage(msg); err != nil {
+					return
+				}
+			case <-pingTicker.C:
+				_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+				if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	// Reader pump
+	go func() {
+		defer h.wg.Done()
+		defer h.remove(c)
+		c.conn.SetReadLimit(wsReadLimitBytes)
+		_ = c.conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
+		c.conn.SetPongHandler(func(string) error {
+			return c.conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
+		})
+		for {
+			if _, _, err := c.conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+func (s *Server) currentSummary() history.Summary {
+	if s.History != nil {
+		if summary, ok := s.History.LatestSummary(); ok {
+			return summary
+		}
+	}
+	if s.Tracker != nil {
+		return history.SummarizeConnectionsWithOptions(
+			s.Tracker.SnapshotConnections(),
+			history.SummarizeOptionsFromTracker(s.Tracker),
+		)
+	}
+	return history.SummarizeConnections(nil)
+}
+
+func (s *Server) broadcastLoop(ctx context.Context, hub *wsHub) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		if ct == nil {
-			continue
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if hub.clientCount() == 0 {
+				continue
+			}
+			msg, err := s.prepareSummaryMessage()
+			if err != nil {
+				continue
+			}
+			hub.broadcast(msg)
 		}
-		payload, err := json.Marshal(history.SummarizeConnections(ct.Data.ToSlice()))
-		if err != nil {
-			continue
-		}
-		msg, err := websocket.NewPreparedMessage(websocket.TextMessage, payload)
-		if err != nil {
-			continue
-		}
-		h.broadcast(msg)
 	}
 }
 
-func (s *Server) Serve() {
-	mux := http.NewServeMux()
+func (s *Server) prepareSummaryMessage() (*websocket.PreparedMessage, error) {
+	payload, err := json.Marshal(s.currentSummary())
+	if err != nil {
+		return nil, err
+	}
+	return websocket.NewPreparedMessage(websocket.TextMessage, payload)
+}
 
+// buildHandler constructs the HTTP mux and associated WebSocket hub.
+func (s *Server) buildHandler() (*http.ServeMux, *wsHub) {
+	mux := http.NewServeMux()
 	hub := newHub()
-	go hub.broadcastLoop(s.Tracker)
 
 	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool {
-			return true
-		},
+		ReadBufferSize:  1024,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.isOriginAllowed,
 	}
 
-	mux.HandleFunc("/data", withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/data", s.withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Invalid request method", http.StatusMethodNotAllowed)
 			return
@@ -175,7 +454,7 @@ func (s *Server) Serve() {
 		_ = json.NewEncoder(w).Encode(sortedConnections(s.Tracker))
 	})))
 
-	mux.HandleFunc("/api/connections", withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/connections", s.withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Invalid request method", http.StatusMethodNotAllowed)
 			return
@@ -205,7 +484,7 @@ func (s *Server) Serve() {
 			pageSize = 200
 		}
 
-		filtered := filterConnections(s.Tracker.Data.ToSlice(), connectionsQuery{
+		filtered := filterConnections(s.Tracker.SnapshotConnections(), connectionsQuery{
 			Interface: interfaceFilter,
 			Direction: directionFilter,
 			Proto:     protoFilter,
@@ -228,7 +507,7 @@ func (s *Server) Serve() {
 		_ = json.NewEncoder(w).Encode(connectionsResponse{Data: paged, Total: total})
 	})))
 
-	mux.HandleFunc("/ws", withCors(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/ws", s.withCors(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Invalid request method", http.StatusMethodNotAllowed)
 			return
@@ -238,101 +517,157 @@ func (s *Server) Serve() {
 		if err != nil {
 			return
 		}
-		hub.add(conn)
-		go func() {
-			defer hub.remove(conn)
-			for {
-				if _, _, err := conn.ReadMessage(); err != nil {
-					return
-				}
-			}
-		}()
+		client, ok := hub.add(conn)
+		if !ok {
+			return
+		}
+		initial, _ := s.prepareSummaryMessage()
+		hub.runClientPumps(client, initial)
 	}))
 
-	mux.HandleFunc("/api/history", withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/history", s.withCors(withCompression(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Invalid request method", http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if s.History == nil {
-			_ = json.NewEncoder(w).Encode([]history.Snapshot{})
+			_ = json.NewEncoder(w).Encode([]history.HistoryPoint{})
 			return
 		}
 
 		rangeKey := r.URL.Query().Get("range")
 		duration, ok := parseRange(rangeKey)
-		if !ok && s.Logger != nil {
-			s.Logger.Warn("Unknown history range; defaulting to 24h", zap.String("range", rangeKey))
+		if !ok {
+			s.logger().Warn("Unknown history range; defaulting to 24h", zap.String("range", rangeKey))
+			rangeKey = "24h"
 		}
-		since := time.Now().Add(-duration)
+
 		queryStart := time.Now()
-		snapshots, err := s.History.GetSnapshotsSince(since)
+		points, err := s.History.GetHistoryPoints(duration)
 		elapsed := time.Since(queryStart)
 		if err != nil {
-			if s.Logger != nil {
-				s.Logger.Warn("History query failed", zap.String("range", rangeKey), zap.Duration("elapsed", elapsed), zap.Error(err))
-			}
+			s.logger().Warn("History query failed",
+				zap.String("range", rangeKey),
+				zap.Duration("elapsed", elapsed),
+				zap.Error(err))
 			http.Error(w, "History query failed", http.StatusInternalServerError)
 			return
 		}
-		if s.Logger != nil && elapsed > 750*time.Millisecond {
-			s.Logger.Warn("History query slow", zap.String("range", rangeKey), zap.Duration("elapsed", elapsed), zap.Int("count", len(snapshots)))
+		if elapsed > 500*time.Millisecond {
+			s.logger().Warn("History query slow",
+				zap.String("range", rangeKey),
+				zap.Duration("elapsed", elapsed),
+				zap.Int("count", len(points)))
 		}
 
-		// ETag based on the last snapshot timestamp + count so unchanged
-		// responses return 304 without re-serializing the full payload.
-		etag := fmt.Sprintf(`"%s-%d"`, rangeKey, 0)
-		if len(snapshots) > 0 {
-			etag = fmt.Sprintf(`"%s-%d-%d"`, rangeKey, snapshots[len(snapshots)-1].Timestamp, len(snapshots))
+		etag := fmt.Sprintf(`"%s-0"`, rangeKey)
+		if len(points) > 0 {
+			last := points[len(points)-1]
+			etag = fmt.Sprintf(`"%s-%d-%d-%d-%d"`, rangeKey, len(points), last.Timestamp, last.BytesIn, last.BytesOut)
 		}
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", "no-cache")
-		if match := r.Header.Get("If-None-Match"); match == etag {
+		if r.Header.Get("If-None-Match") == etag {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 
-		_ = json.NewEncoder(w).Encode(snapshots)
+		_ = json.NewEncoder(w).Encode(points)
 	})))
 
 	webDir := s.WebDir
 	if webDir == "" {
 		webDir = "web/dist"
 	}
-	indexPath := filepath.Join(webDir, "index.html")
+	absWebDir, _ := filepath.Abs(webDir)
+	indexPath := filepath.Join(absWebDir, "index.html")
 
-	mux.HandleFunc("/", withCors(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", s.withCors(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "Invalid request method", http.StatusMethodNotAllowed)
 			return
 		}
 
-		requestPath := filepath.Clean(r.URL.Path)
-		if strings.Contains(requestPath, "..") {
+		// Never serve SPA HTML for unknown API routes.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
 			return
 		}
 
-		ext := filepath.Ext(requestPath)
-		filePath := filepath.Join(webDir, requestPath)
-		if ext == "" {
+		cleanPath := filepath.Clean("/" + r.URL.Path)
+		relPath := strings.TrimPrefix(cleanPath, "/")
+		candidate := filepath.Join(absWebDir, relPath)
+
+		relCheck, err := filepath.Rel(absWebDir, candidate)
+		if err != nil || strings.HasPrefix(relCheck, "..") {
+			http.NotFound(w, r)
+			return
+		}
+
+		if filepath.Ext(cleanPath) == "" {
 			http.ServeFile(w, r, indexPath)
 			return
 		}
 
-		if info, err := os.Stat(filePath); err == nil && !info.IsDir() {
-			http.ServeFile(w, r, filePath)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			http.ServeFile(w, r, candidate)
 			return
 		}
 		http.NotFound(w, r)
 	}))
 
-	url := fmt.Sprintf("%s:%d", s.Addr, s.Port)
-	fmt.Println("Server is running on ", url)
-	if err := http.ListenAndServe(url, mux); err != nil {
-		fmt.Printf("Error starting server: %v\n", err)
+	return mux, hub
+}
+
+// Run starts the HTTP/WebSocket server and blocks until ctx is canceled or a fatal error occurs.
+func (s *Server) Run(ctx context.Context) error {
+	mux, hub := s.buildHandler()
+
+	addr := fmt.Sprintf("%s:%d", s.Addr, s.Port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
 	}
+
+	httpServer := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	var loopWG sync.WaitGroup
+	loopWG.Add(1)
+	go func() {
+		defer loopWG.Done()
+		s.broadcastLoop(ctx, hub)
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		s.logger().Info("HTTP server listening", zap.String("addr", ln.Addr().String()))
+		if serveErr := httpServer.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+		close(errCh)
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		runErr = err
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+	hub.closeAll()
+	loopWG.Wait()
+
+	return runErr
 }
 
 func parseRange(value string) (time.Duration, bool) {
@@ -400,7 +735,7 @@ func filterConnections(conns []ct.Connection, query connectionsQuery) []ct.Conne
 			}
 		}
 		if query.Proto != "" && query.Proto != "all" {
-			if protocolLabel(conn.Proto) != query.Proto {
+			if network.ProtocolLabel(conn.Proto) != query.Proto {
 				continue
 			}
 		}
@@ -434,7 +769,7 @@ func matchesSearch(conn ct.Connection, query string) bool {
 	if strings.Contains(strings.ToLower(interfaceName(conn)), query) {
 		return true
 	}
-	if strings.Contains(strings.ToLower(protocolLabel(conn.Proto)), query) {
+	if strings.Contains(strings.ToLower(network.ProtocolLabel(conn.Proto)), query) {
 		return true
 	}
 	if conn.Container != nil {
@@ -486,7 +821,7 @@ func sortConnections(conns []ct.Connection, sortField, order string) {
 		case "direction":
 			cmp = compareUint8(left.Direction, right.Direction)
 		case "proto":
-			cmp = compareString(protocolLabel(left.Proto), protocolLabel(right.Proto))
+			cmp = compareString(network.ProtocolLabel(left.Proto), network.ProtocolLabel(right.Proto))
 		case "container":
 			cmp = compareString(containerName(left), containerName(right))
 		default:
@@ -519,17 +854,6 @@ func containerName(conn ct.Connection) string {
 	return "Host"
 }
 
-func protocolLabel(proto uint8) string {
-	switch proto {
-	case 6:
-		return "tcp"
-	case 17:
-		return "udp"
-	default:
-		return "other"
-	}
-}
-
 func compareString(left, right string) int {
 	if left == right {
 		return 0
@@ -560,25 +884,25 @@ func compareUint8(left, right uint8) int {
 	return 1
 }
 
-func sortedConnections(tracker *ct.ConnectionTracker) []ct.Connection {
-	if tracker == nil {
+func sortedConnections(tr *ct.ConnectionTracker) []ct.Connection {
+	if tr == nil {
 		return []ct.Connection{}
 	}
-	data := tracker.Data.ToSlice()
+	data := tr.SnapshotConnections()
 	sort.Slice(data, func(i, j int) bool {
-		if data[i].IfIndex == data[j].IfIndex {
-			if data[i].CgroupID == data[j].CgroupID {
-				if data[i].Direction == data[j].Direction {
-					if data[i].Saddr == data[j].Saddr {
-						return data[i].Daddr < data[j].Daddr
-					}
-					return data[i].Saddr < data[j].Saddr
-				}
-				return data[i].Direction < data[j].Direction
-			}
+		if data[i].IfIndex != data[j].IfIndex {
+			return data[i].IfIndex < data[j].IfIndex
+		}
+		if data[i].CgroupID != data[j].CgroupID {
 			return data[i].CgroupID < data[j].CgroupID
 		}
-		return data[i].IfIndex < data[j].IfIndex
+		if data[i].Direction != data[j].Direction {
+			return data[i].Direction < data[j].Direction
+		}
+		if data[i].Saddr != data[j].Saddr {
+			return data[i].Saddr < data[j].Saddr
+		}
+		return data[i].Daddr < data[j].Daddr
 	})
 	return data
 }

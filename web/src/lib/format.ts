@@ -13,11 +13,34 @@ export const formatBytes = (value: number) => {
     return `${size.toFixed(precision)} ${units[unitIndex]}`
 }
 
+export const formatBytesPerSec = (value: number) => `${formatBytes(value)}/s`
+
 export const formatCount = (value: number) => {
     if (!Number.isFinite(value)) {
         return "0"
     }
     return value.toLocaleString()
+}
+
+export const formatAxisTimestamp = (ts: number, range: string) => {
+    const date = new Date(ts)
+    if (range === "7d") {
+        return date.toLocaleDateString([], { month: "short", day: "numeric" })
+    }
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+}
+
+export const formatTooltipTimestamp = (ts: number, range: string) => {
+    const date = new Date(ts)
+    if (range === "7d" || range === "24h") {
+        return date.toLocaleString([], {
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+        })
+    }
+    return date.toLocaleTimeString()
 }
 
 export const directionLabel = (direction: number) => {

@@ -3,69 +3,173 @@ package history
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/akiasmaka/home-network-tracker/go-loader/pkg/tracker"
 	_ "modernc.org/sqlite"
 )
 
-// DB wraps a SQLite database for persisting snapshots and connections.
+const (
+	oneMinMs   = int64(60 * 1000)
+	fiveMinMs  = int64(5 * 60 * 1000)
+	oneHourMs  = int64(60 * 60 * 1000)
+	sixHoursMs = int64(6 * 60 * 60 * 1000)
+	oneDayMs   = int64(24 * 60 * 60 * 1000)
+)
+
+var errDBClosed = errors.New("history database is closed")
+
+// DB wraps a SQLite database for persisting snapshots and connections safely under one mutex.
 type DB struct {
-	db *sql.DB
-	mu sync.Mutex
+	mu     sync.Mutex
+	db     *sql.DB
+	closed bool
 }
 
 const schema = `
 CREATE TABLE IF NOT EXISTS snapshots_raw (
-	timestamp INTEGER PRIMARY KEY,
-	summary   TEXT NOT NULL
+	timestamp      INTEGER PRIMARY KEY,
+	summary        TEXT    NOT NULL,
+	bytes_in_delta INTEGER NOT NULL DEFAULT 0,
+	bytes_out_delta INTEGER NOT NULL DEFAULT 0,
+	duration_ms    INTEGER NOT NULL DEFAULT 1000
 );
 
 CREATE TABLE IF NOT EXISTS snapshots_1m (
-	timestamp INTEGER PRIMARY KEY,
-	summary   TEXT NOT NULL
+	timestamp      INTEGER PRIMARY KEY,
+	summary        TEXT    NOT NULL,
+	bytes_in_delta INTEGER NOT NULL DEFAULT 0,
+	bytes_out_delta INTEGER NOT NULL DEFAULT 0,
+	duration_ms    INTEGER NOT NULL DEFAULT 60000
 );
 
 CREATE TABLE IF NOT EXISTS snapshots_5m (
-	timestamp INTEGER PRIMARY KEY,
-	summary   TEXT NOT NULL
+	timestamp      INTEGER PRIMARY KEY,
+	summary        TEXT    NOT NULL,
+	bytes_in_delta INTEGER NOT NULL DEFAULT 0,
+	bytes_out_delta INTEGER NOT NULL DEFAULT 0,
+	duration_ms    INTEGER NOT NULL DEFAULT 300000
 );
 
 CREATE TABLE IF NOT EXISTS connections (
-	key         BLOB    PRIMARY KEY,
-	data        TEXT    NOT NULL,
+	key          BLOB    PRIMARY KEY,
+	data         TEXT    NOT NULL,
 	last_updated INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_connections_last_updated ON connections(last_updated);
 `
 
-// OpenDB opens (or creates) a SQLite database at dbPath and applies the schema.
+// OpenDB opens (or creates) a SQLite database at dbPath, applies schema and migrations.
 func OpenDB(dbPath string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(wal)&_pragma=busy_timeout(5000)&_pragma=synchronous(normal)")
+	dsn := dbPath + "?_pragma=journal_mode(wal)&_pragma=busy_timeout(5000)&_pragma=synchronous(normal)&_pragma=wal_autocheckpoint(1000)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	// Single writer connection to avoid SQLITE_BUSY under concurrent access.
 	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(schema); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+
+	if err := migrateSnapshotTables(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 
 	return &DB{db: db}, nil
 }
 
-// Close closes the underlying database.
+func migrateSnapshotTables(db *sql.DB) error {
+	tables := []struct {
+		name         string
+		defaultDurMs int64
+	}{
+		{"snapshots_raw", 1000},
+		{"snapshots_1m", oneMinMs},
+		{"snapshots_5m", fiveMinMs},
+	}
+
+	for _, tbl := range tables {
+		cols, err := tableColumns(db, tbl.name)
+		if err != nil {
+			return err
+		}
+		if !cols["bytes_in_delta"] {
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN bytes_in_delta INTEGER NOT NULL DEFAULT 0`, tbl.name)); err != nil {
+				return err
+			}
+		}
+		if !cols["bytes_out_delta"] {
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN bytes_out_delta INTEGER NOT NULL DEFAULT 0`, tbl.name)); err != nil {
+				return err
+			}
+		}
+		if !cols["duration_ms"] {
+			if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT %d`, tbl.name, tbl.defaultDurMs)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+// Close closes the underlying database safely.
 func (d *DB) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	d.closed = true
 	return d.db.Close()
+}
+
+// Checkpoint runs a SQLite WAL checkpoint ("PASSIVE" or "TRUNCATE") to prevent unbounded WAL growth.
+func (d *DB) Checkpoint(mode string) error {
+	if mode != "PASSIVE" && mode != "TRUNCATE" && mode != "RESTART" {
+		mode = "PASSIVE"
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	_, err := d.db.Exec(fmt.Sprintf(`PRAGMA wal_checkpoint(%s)`, mode))
+	return err
 }
 
 // InsertSnapshot inserts a snapshot into the raw (1-second) table.
@@ -74,190 +178,208 @@ func (d *DB) InsertSnapshot(snap Snapshot) error {
 	if err != nil {
 		return fmt.Errorf("marshal summary: %w", err)
 	}
+	durMs := snap.DurationMs
+	if durMs <= 0 {
+		durMs = 1000
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return errDBClosed
+	}
+
 	_, err = d.db.Exec(
-		`INSERT OR REPLACE INTO snapshots_raw (timestamp, summary) VALUES (?, ?)`,
-		snap.Timestamp, string(summaryJSON),
+		`INSERT OR REPLACE INTO snapshots_raw (timestamp, summary, bytes_in_delta, bytes_out_delta, duration_ms)
+		 VALUES (?, ?, ?, ?, ?)`,
+		snap.Timestamp,
+		string(summaryJSON),
+		int64(snap.BytesInDelta),
+		int64(snap.BytesOutDelta),
+		durMs,
 	)
 	return err
 }
 
-// QuerySnapshots returns snapshots from the appropriate tier table for the
-// given time range. It selects the tier based on the span between sinceMs and
-// the current time:
-//   - <= 1 hour → snapshots_raw  (1-second resolution)
-//   - <= 24 hours → snapshots_1m (1-minute resolution)
-//   - otherwise → snapshots_5m   (5-minute resolution)
-func (d *DB) QuerySnapshots(sinceMs int64, nowMs int64) ([]Snapshot, error) {
-	spanMs := nowMs - sinceMs
-
-	const (
-		oneHourMs = 60 * 60 * 1000
-		oneDayMs  = 24 * 60 * 60 * 1000
-	)
-
-	queryRange := func(table string, startMs int64, endMs int64) ([]Snapshot, error) {
-		if startMs > endMs {
-			return []Snapshot{}, nil
-		}
-		rows, err := d.db.Query(
-			fmt.Sprintf(`SELECT timestamp, summary FROM %s WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC`, table),
-			startMs,
-			endMs,
-		)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-
-		var snapshots []Snapshot
-		for rows.Next() {
-			var s Snapshot
-			var summaryJSON string
-			if err := rows.Scan(&s.Timestamp, &summaryJSON); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal([]byte(summaryJSON), &s.Summary); err != nil {
-				return nil, fmt.Errorf("unmarshal summary: %w", err)
-			}
-			snapshots = append(snapshots, s)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		if snapshots == nil {
-			snapshots = []Snapshot{}
-		}
-		return snapshots, nil
+// QueryHistoryPoints returns uniformly bucketed throughput points for rangeDuration ending at nowMs.
+// It queries only integer delta columns (never reading or unmarshaling JSON blobs) across
+// strictly disjoint tier boundaries to avoid boundary duplicates and mixed-resolution jumps.
+func (d *DB) QueryHistoryPoints(rangeDuration time.Duration, nowMs int64) ([]HistoryPoint, error) {
+	spanMs := rangeDuration.Milliseconds()
+	if spanMs <= 0 {
+		spanMs = oneDayMs
 	}
+	sinceMs := nowMs - spanMs
 
-	maxInt64 := func(a int64, b int64) int64 {
-		if a > b {
-			return a
-		}
-		return b
-	}
-
-	var snapshots []Snapshot
+	var bucketMs int64
 	switch {
 	case spanMs <= oneHourMs:
-		return queryRange("snapshots_raw", sinceMs, nowMs)
+		bucketMs = 10 * 1000 // 10s buckets (~360 points for 1h)
+	case spanMs <= sixHoursMs:
+		bucketMs = oneMinMs // 1m buckets (~360 points for 6h)
 	case spanMs <= oneDayMs:
-		oneHourStart := nowMs - oneHourMs
-		if sinceMs < oneHourStart {
-			part, err := queryRange("snapshots_1m", sinceMs, oneHourStart)
-			if err != nil {
-				return nil, err
-			}
-			snapshots = append(snapshots, part...)
-		}
-		part, err := queryRange("snapshots_raw", maxInt64(sinceMs, oneHourStart), nowMs)
-		if err != nil {
-			return nil, err
-		}
-		snapshots = append(snapshots, part...)
+		bucketMs = fiveMinMs // 5m buckets (~288 points for 24h)
 	default:
-		oneDayStart := nowMs - oneDayMs
-		oneHourStart := nowMs - oneHourMs
-		if sinceMs < oneDayStart {
-			part, err := queryRange("snapshots_5m", sinceMs, oneDayStart)
-			if err != nil {
-				return nil, err
-			}
-			snapshots = append(snapshots, part...)
-		}
-		if maxInt64(sinceMs, oneDayStart) < oneHourStart {
-			part, err := queryRange("snapshots_1m", maxInt64(sinceMs, oneDayStart), oneHourStart)
-			if err != nil {
-				return nil, err
-			}
-			snapshots = append(snapshots, part...)
-		}
-		part, err := queryRange("snapshots_raw", maxInt64(sinceMs, oneHourStart), nowMs)
-		if err != nil {
-			return nil, err
-		}
-		snapshots = append(snapshots, part...)
+		bucketMs = 30 * oneMinMs // 30m buckets (~336 points for 7d)
 	}
-
-	if snapshots == nil {
-		snapshots = []Snapshot{}
-	}
-	return snapshots, nil
-}
-
-// Downsample aggregates raw snapshots older than 1 hour into 1-minute buckets,
-// and 1-minute snapshots older than 24 hours into 5-minute buckets.
-func (d *DB) Downsample(nowMs int64) error {
-	const (
-		oneHourMs = 60 * 60 * 1000
-		oneDayMs  = 24 * 60 * 60 * 1000
-		oneMinMs  = 60 * 1000
-		fiveMinMs = 5 * 60 * 1000
-	)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	// --- raw → 1m ---
-	rawCutoff := nowMs - oneHourMs
-	if err := d.aggregate("snapshots_raw", "snapshots_1m", rawCutoff, oneMinMs); err != nil {
-		return fmt.Errorf("downsample raw→1m: %w", err)
+	if d.closed {
+		return nil, errDBClosed
 	}
 
-	// --- 1m → 5m ---
-	cutoff1m := nowMs - oneDayMs
-	if err := d.aggregate("snapshots_1m", "snapshots_5m", cutoff1m, fiveMinMs); err != nil {
-		return fmt.Errorf("downsample 1m→5m: %w", err)
+	// Discover actual tier boundaries so rows waiting for the next downsampling tick
+	// are never dropped and boundary timestamps are never double-counted.
+	rawMin := d.minTimestampLocked("snapshots_raw", nowMs+1)
+	m1Min := d.minTimestampBeforeLocked("snapshots_1m", rawMin, rawMin)
+
+	var query string
+	var args []any
+
+	switch {
+	case spanMs <= oneHourMs:
+		// If snapshots_raw covers sinceMs, only query raw; otherwise include 1m before rawMin.
+		if sinceMs >= rawMin {
+			query = `
+				SELECT (timestamp / ?) * ? AS bts,
+				       SUM(bytes_in_delta),
+				       SUM(bytes_out_delta),
+				       SUM(duration_ms)
+				FROM snapshots_raw
+				WHERE timestamp >= ? AND timestamp <= ?
+				GROUP BY bts
+				ORDER BY bts ASC`
+			args = []any{bucketMs, bucketMs, sinceMs, nowMs}
+		} else {
+			query = `
+				SELECT (timestamp / ?) * ? AS bts,
+				       SUM(bytes_in_delta),
+				       SUM(bytes_out_delta),
+				       SUM(duration_ms)
+				FROM (
+					SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+					FROM snapshots_1m
+					WHERE timestamp >= ? AND timestamp < ?
+					UNION ALL
+					SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+					FROM snapshots_raw
+					WHERE timestamp >= ? AND timestamp <= ?
+				)
+				GROUP BY bts
+				ORDER BY bts ASC`
+			args = []any{bucketMs, bucketMs, sinceMs, rawMin, maxInt64(sinceMs, rawMin), nowMs}
+		}
+
+	case spanMs <= oneDayMs:
+		query = `
+			SELECT (timestamp / ?) * ? AS bts,
+			       SUM(bytes_in_delta),
+			       SUM(bytes_out_delta),
+			       SUM(duration_ms)
+			FROM (
+				SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+				FROM snapshots_1m
+				WHERE timestamp >= ? AND timestamp < ?
+				UNION ALL
+				SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+				FROM snapshots_raw
+				WHERE timestamp >= ? AND timestamp <= ?
+			)
+			GROUP BY bts
+			ORDER BY bts ASC`
+		args = []any{bucketMs, bucketMs, sinceMs, rawMin, maxInt64(sinceMs, rawMin), nowMs}
+
+	default:
+		query = `
+			SELECT (timestamp / ?) * ? AS bts,
+			       SUM(bytes_in_delta),
+			       SUM(bytes_out_delta),
+			       SUM(duration_ms)
+			FROM (
+				SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+				FROM snapshots_5m
+				WHERE timestamp >= ? AND timestamp < ?
+				UNION ALL
+				SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+				FROM snapshots_1m
+				WHERE timestamp >= ? AND timestamp < ?
+				UNION ALL
+				SELECT timestamp, bytes_in_delta, bytes_out_delta, duration_ms
+				FROM snapshots_raw
+				WHERE timestamp >= ? AND timestamp <= ?
+			)
+			GROUP BY bts
+			ORDER BY bts ASC`
+		args = []any{
+			bucketMs, bucketMs,
+			sinceMs, m1Min,
+			maxInt64(sinceMs, m1Min), rawMin,
+			maxInt64(sinceMs, rawMin), nowMs,
+		}
+	}
+
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	points := make([]HistoryPoint, 0, 256)
+	for rows.Next() {
+		var ts, sumIn, sumOut, sumDur int64
+		if err := rows.Scan(&ts, &sumIn, &sumOut, &sumDur); err != nil {
+			return nil, err
+		}
+		if sumIn < 0 {
+			sumIn = 0
+		}
+		if sumOut < 0 {
+			sumOut = 0
+		}
+		if sumDur <= 0 {
+			sumDur = bucketMs
+		}
+		sec := float64(sumDur) / 1000.0
+		points = append(points, HistoryPoint{
+			Timestamp:      ts,
+			BytesIn:        uint64(sumIn),
+			BytesOut:       uint64(sumOut),
+			BytesInPerSec:  float64(sumIn) / sec,
+			BytesOutPerSec: float64(sumOut) / sec,
+			DurationMs:     sumDur,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return points, nil
+}
+
+// Downsample aggregates complete buckets from raw -> 1m (older than 1h) and
+// 1m -> 5m (older than 24h) entirely in SQL with O(1) Go memory.
+func (d *DB) Downsample(nowMs int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errDBClosed
+	}
+
+	rawCutoff := ((nowMs - oneHourMs) / oneMinMs) * oneMinMs
+	if err := d.aggregateSQL("snapshots_raw", "snapshots_1m", rawCutoff, oneMinMs); err != nil {
+		return fmt.Errorf("downsample raw->1m: %w", err)
+	}
+
+	cutoff1m := ((nowMs - oneDayMs) / fiveMinMs) * fiveMinMs
+	if err := d.aggregateSQL("snapshots_1m", "snapshots_5m", cutoff1m, fiveMinMs); err != nil {
+		return fmt.Errorf("downsample 1m->5m: %w", err)
 	}
 
 	return nil
 }
 
-// aggregate reads rows from srcTable with timestamp < cutoff, groups them into
-// buckets of bucketMs width, averages/sums the summary fields, inserts the
-// results into dstTable, and deletes the originals from srcTable.
-func (d *DB) aggregate(srcTable, dstTable string, cutoff, bucketMs int64) error {
-	query := fmt.Sprintf(
-		`SELECT timestamp, summary FROM %s WHERE timestamp < ? ORDER BY timestamp ASC`,
-		srcTable,
-	)
-	rows, err := d.db.Query(query, cutoff)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	// Group by bucket.
-	type bucket struct {
-		ts        int64 // bucket key (floored timestamp)
-		summaries []Summary
-	}
-	buckets := make(map[int64]*bucket)
-	var bucketOrder []int64
-
-	for rows.Next() {
-		var ts int64
-		var summaryJSON string
-		if err := rows.Scan(&ts, &summaryJSON); err != nil {
-			return err
-		}
-		var s Summary
-		if err := json.Unmarshal([]byte(summaryJSON), &s); err != nil {
-			return err
-		}
-		bKey := (ts / bucketMs) * bucketMs
-		if _, ok := buckets[bKey]; !ok {
-			buckets[bKey] = &bucket{ts: bKey}
-			bucketOrder = append(bucketOrder, bKey)
-		}
-		buckets[bKey].summaries = append(buckets[bKey].summaries, s)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(buckets) == 0 {
+func (d *DB) aggregateSQL(srcTable, dstTable string, cutoff, bucketMs int64) error {
+	if cutoff <= 0 {
 		return nil
 	}
 
@@ -267,54 +389,53 @@ func (d *DB) aggregate(srcTable, dstTable string, cutoff, bucketMs int64) error 
 	}
 	defer tx.Rollback()
 
-	insertStmt, err := tx.Prepare(
-		fmt.Sprintf(`INSERT OR REPLACE INTO %s (timestamp, summary) VALUES (?, ?)`, dstTable),
+	insertQuery := fmt.Sprintf(`
+		INSERT OR REPLACE INTO %s (timestamp, summary, bytes_in_delta, bytes_out_delta, duration_ms)
+		SELECT
+			agg.bucket_ts,
+			src.summary,
+			agg.sum_in,
+			agg.sum_out,
+			agg.sum_dur
+		FROM (
+			SELECT
+				(timestamp / ?) * ? AS bucket_ts,
+				MAX(timestamp) AS max_ts,
+				SUM(bytes_in_delta) AS sum_in,
+				SUM(bytes_out_delta) AS sum_out,
+				SUM(duration_ms) AS sum_dur
+			FROM %s
+			WHERE timestamp < ?
+			GROUP BY bucket_ts
+		) agg
+		JOIN %s src ON src.timestamp = agg.max_ts`,
+		dstTable, srcTable, srcTable,
 	)
-	if err != nil {
+
+	if _, err := tx.Exec(insertQuery, bucketMs, bucketMs, cutoff); err != nil {
 		return err
 	}
-	defer insertStmt.Close()
 
-	for _, bKey := range bucketOrder {
-		b := buckets[bKey]
-		merged := mergeSummaries(b.summaries)
-		data, err := json.Marshal(merged)
-		if err != nil {
-			return err
-		}
-		if _, err := insertStmt.Exec(b.ts, string(data)); err != nil {
-			return err
-		}
-	}
-
-	// Delete aggregated rows from source.
-	if _, err := tx.Exec(
-		fmt.Sprintf(`DELETE FROM %s WHERE timestamp < ?`, srcTable),
-		cutoff,
-	); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM %s WHERE timestamp < ?`, srcTable), cutoff); err != nil {
 		return err
 	}
 
 	return tx.Commit()
 }
 
-// Prune deletes data older than the retention windows:
-//   - snapshots_raw: older than 1 hour
-//   - snapshots_1m:  older than 24 hours
-//   - snapshots_5m:  older than 7 days
+// Prune deletes data older than retention windows, leaving one full bucket margin
+// on raw/1m tiers so Downsample always aggregates complete buckets before pruning.
 func (d *DB) Prune(nowMs int64, retentionMs int64) error {
-	const (
-		oneHourMs = 60 * 60 * 1000
-		oneDayMs  = 24 * 60 * 60 * 1000
-	)
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return errDBClosed
+	}
 
-	if _, err := d.db.Exec(`DELETE FROM snapshots_raw WHERE timestamp < ?`, nowMs-oneHourMs); err != nil {
+	if _, err := d.db.Exec(`DELETE FROM snapshots_raw WHERE timestamp < ?`, nowMs-oneHourMs-oneMinMs); err != nil {
 		return err
 	}
-	if _, err := d.db.Exec(`DELETE FROM snapshots_1m WHERE timestamp < ?`, nowMs-oneDayMs); err != nil {
+	if _, err := d.db.Exec(`DELETE FROM snapshots_1m WHERE timestamp < ?`, nowMs-oneDayMs-fiveMinMs); err != nil {
 		return err
 	}
 	if _, err := d.db.Exec(`DELETE FROM snapshots_5m WHERE timestamp < ?`, nowMs-retentionMs); err != nil {
@@ -323,10 +444,34 @@ func (d *DB) Prune(nowMs int64, retentionMs int64) error {
 	return nil
 }
 
-// SaveConnections persists the current connection state to the database.
-func (d *DB) SaveConnections(entries []tracker.Entry, keys []tracker.ConnectionKey) error {
+func (d *DB) minTimestampLocked(table string, fallback int64) int64 {
+	var ts sql.NullInt64
+	if err := d.db.QueryRow(fmt.Sprintf(`SELECT MIN(timestamp) FROM %s`, table)).Scan(&ts); err != nil || !ts.Valid {
+		return fallback
+	}
+	return ts.Int64
+}
+
+func (d *DB) minTimestampBeforeLocked(table string, before int64, fallback int64) int64 {
+	var ts sql.NullInt64
+	if err := d.db.QueryRow(fmt.Sprintf(`SELECT MIN(timestamp) FROM %s WHERE timestamp < ?`, table), before).Scan(&ts); err != nil || !ts.Valid {
+		return fallback
+	}
+	return ts.Int64
+}
+
+// SaveConnectionsDelta incrementally upserts dirty connections, removes deleted keys,
+// and prunes expired persisted records instead of rewriting the entire table.
+func (d *DB) SaveConnectionsDelta(upserts []tracker.KeyedEntry, deletes []tracker.ConnectionKey, expireBeforeMs int64) error {
+	if len(upserts) == 0 && len(deletes) == 0 && expireBeforeMs <= 0 {
+		return nil
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return errDBClosed
+	}
 
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -334,23 +479,45 @@ func (d *DB) SaveConnections(entries []tracker.Entry, keys []tracker.ConnectionK
 	}
 	defer tx.Rollback()
 
-	// Clear old connections and write fresh state.
-	if _, err := tx.Exec(`DELETE FROM connections`); err != nil {
-		return err
-	}
-
-	stmt, err := tx.Prepare(`INSERT INTO connections (key, data, last_updated) VALUES (?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for i, entry := range entries {
-		data, err := json.Marshal(entry.Connection)
+	if len(upserts) > 0 {
+		stmt, err := tx.Prepare(`INSERT OR REPLACE INTO connections (key, data, last_updated) VALUES (?, ?, ?)`)
 		if err != nil {
 			return err
 		}
-		if _, err := stmt.Exec(keys[i][:], string(data), entry.LastUpdated); err != nil {
+		for _, item := range upserts {
+			data, err := json.Marshal(item.Entry.Connection)
+			if err != nil {
+				_ = stmt.Close()
+				return err
+			}
+			if _, err := stmt.Exec(item.Key[:], string(data), item.Entry.LastUpdated); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+		}
+		if err := stmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	if len(deletes) > 0 {
+		delStmt, err := tx.Prepare(`DELETE FROM connections WHERE key = ?`)
+		if err != nil {
+			return err
+		}
+		for _, k := range deletes {
+			if _, err := delStmt.Exec(k[:]); err != nil {
+				_ = delStmt.Close()
+				return err
+			}
+		}
+		if err := delStmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	if expireBeforeMs > 0 {
+		if _, err := tx.Exec(`DELETE FROM connections WHERE last_updated < ?`, expireBeforeMs); err != nil {
 			return err
 		}
 	}
@@ -358,9 +525,15 @@ func (d *DB) SaveConnections(entries []tracker.Entry, keys []tracker.ConnectionK
 	return tx.Commit()
 }
 
-// LoadConnections reads persisted connections from the database.
-func (d *DB) LoadConnections() ([]tracker.Entry, []tracker.ConnectionKey, error) {
-	rows, err := d.db.Query(`SELECT key, data, last_updated FROM connections`)
+// LoadConnections reads non-expired persisted connections from SQLite.
+func (d *DB) LoadConnections(minLastUpdatedMs int64) ([]tracker.Entry, []tracker.ConnectionKey, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, nil, errDBClosed
+	}
+
+	rows, err := d.db.Query(`SELECT key, data, last_updated FROM connections WHERE last_updated >= ?`, minLastUpdatedMs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -377,7 +550,8 @@ func (d *DB) LoadConnections() ([]tracker.Entry, []tracker.ConnectionKey, error)
 		}
 		var conn tracker.Connection
 		if err := json.Unmarshal([]byte(dataJSON), &conn); err != nil {
-			return nil, nil, err
+			// Skip corrupted individual rows instead of failing the entire startup load.
+			continue
 		}
 		var key tracker.ConnectionKey
 		copy(key[:], keyBlob)
@@ -390,19 +564,9 @@ func (d *DB) LoadConnections() ([]tracker.Entry, []tracker.ConnectionKey, error)
 	return entries, keys, rows.Err()
 }
 
-// mergeSummaries picks the last snapshot in the bucket.
-//
-// Each snapshot is a point-in-time gauge of the system state (cumulative byte
-// counters, current connection counts, etc.). The last value in a time bucket
-// is the most representative endpoint — it preserves gauge semantics and
-// allows the UI to compute deltas between consecutive bucket endpoints to
-// derive bandwidth/rates. Averaging these gauges produces values that are
-// neither a rate nor a meaningful total, so we avoid it.
-func mergeSummaries(summaries []Summary) Summary {
-	if len(summaries) == 0 {
-		return Summary{}
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
 	}
-	// Summaries are ordered by ascending timestamp (from the SQL query),
-	// so the last element is the most recent measurement in this bucket.
-	return summaries[len(summaries)-1]
+	return b
 }

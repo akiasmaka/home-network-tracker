@@ -196,10 +196,12 @@ func generateTraffic(t *testing.T, hostname string) {
 	}
 }
 
+var httpClient = &http.Client{Timeout: 5 * time.Second}
+
 func waitForHTTP(t *testing.T, url string) {
 	deadline := time.Now().Add(productStartWait)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(url)
+		resp, err := httpClient.Get(url)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
@@ -241,7 +243,7 @@ func waitForConnection(t *testing.T, saddr string, daddrs []string, cgroupID uin
 }
 
 func fetchConnections() ([]Connection, error) {
-	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/data", productPort))
+	resp, err := httpClient.Get(fmt.Sprintf("http://localhost:%d/data", productPort))
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +479,7 @@ func sameStringSlice(a, b []string) bool {
 func normalizeSlice(in []string) []string {
 	out := append([]string{}, in...)
 	for i, v := range out {
-		out[i] = strings.TrimSpace(v)
+		out[i] = strings.TrimSuffix(strings.TrimSpace(v), ".")
 	}
 	sort.Strings(out)
 	return out
